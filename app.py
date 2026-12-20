@@ -54,7 +54,7 @@ st.markdown("""
 def linear_score(value, low, high, invert=False):
     """Mappa un valore grezzo su scala 0-100 tramite interpolazione lineare con clipping."""
     if value is None or pd.isna(value) or np.isinf(value):
-        return 50.0  # Neutro in caso di dato mancante
+        return 50.0
     if invert:
         score = 100.0 * (high - value) / (high - low)
     else:
@@ -89,14 +89,12 @@ def fetch_stock_bundle(ticker_symbol, portfolio_tickers):
     raw_prices = yf.download(all_tickers, period="3y", auto_adjust=True, progress=False)
     prices = extract_close_prices(raw_prices, all_tickers)
 
-    # Bilanci per CROCI
     try:
         cf = t.cashflow
         bs = t.balance_sheet
     except Exception:
         cf, bs = pd.DataFrame(), pd.DataFrame()
 
-    # Sorprese utili (ultimi 4 trimestri)
     try:
         ed = t.earnings_dates
     except Exception:
@@ -112,7 +110,7 @@ def fetch_stock_bundle(ticker_symbol, portfolio_tickers):
 
 
 def compute_croci(info, cf, bs):
-    """Calcola CROCI = Free Cash Flow / Capitale Investito. Fallback su ROE per banche/assicurazioni."""
+    """Calcola CROCI = Free Cash Flow / Capitale Investito. Fallback su ROE per finanziari."""
     sector = info.get("sector", "")
     if sector == "Financial Services":
         roe = info.get("returnOnEquity")
@@ -121,13 +119,14 @@ def compute_croci(info, cf, bs):
     fcf = None
     if cf is not None and not cf.empty:
         for key in ["Free Cash Flow", "FreeCashFlow"]:
-            if key in cf.index:
-                fcf = cf.loc[key].dropna().iloc[0] if not cf.loc[key].dropna().empty else None
+            if key in cf.index and not cf.loc[key].dropna().empty:
+                fcf = cf.loc[key].dropna().iloc[0]
                 break
         if fcf is None and "Operating Cash Flow" in cf.index and "Capital Expenditure" in cf.index:
-            ocf = cf.loc["Operating Cash Flow"].dropna().iloc[0]
-            capex = cf.loc["Capital Expenditure"].dropna().iloc[0]
-            fcf = ocf + capex  # capex in yfinance è negativo
+            ocf_s = cf.loc["Operating Cash Flow"].dropna()
+            capex_s = cf.loc["Capital Expenditure"].dropna()
+            if not ocf_s.empty and not capex_s.empty:
+                fcf = ocf_s.iloc[0] + capex_s.iloc[0]
 
     if fcf is None:
         fcf = info.get("freeCashflow")
@@ -159,15 +158,35 @@ def compute_scorecard(ticker, portfolio_tickers, bundle, mar_annual):
 
     flags = []
 
-    # 1. VALUTAZIONE (Forward P/E, fallback Trailing P/E)
-    f_pe = info.get("forwardPE") or info.get("trailingPE")
-    if f_pe is None or f_pe <= 0:
+    # 1. VALUTAZIONE (con sanity check tra Forward P/E e Trailing P/E)
+    f_pe = info.get("forwardPE")
+    t_pe = info.get("trailingPE")
+    pe_used = None
+    val_display = "N/A o Utili negativi"
+
+    if f_pe is not None and f_pe > 0 and t_pe is not None and t_pe > 0:
+        ratio = f_pe / t_pe
+        if ratio < 0.40 or ratio > 2.50:
+            pe_used = t_pe
+            val_display = f"Trailing {t_pe:.1f}x (Fwd {f_pe:.1f}x scartato)"
+            flags.append(
+                f"Anomalia Yahoo Finance: Forward P/E ({f_pe:.1f}x) diverge troppo dal Trailing P/E ({t_pe:.1f}x). Applicato il Trailing P/E."
+            )
+        else:
+            pe_used = f_pe
+            val_display = f"Fwd {f_pe:.1f}x | Trail {t_pe:.1f}x"
+    elif f_pe is not None and f_pe > 0:
+        pe_used = f_pe
+        val_display = f"Fwd {f_pe:.1f}x"
+    elif t_pe is not None and t_pe > 0:
+        pe_used = t_pe
+        val_display = f"Trailing {t_pe:.1f}x"
+
+    if pe_used is None:
         val_score = 15.0
-        val_display = "N/A o Utili negativi"
-        flags.append("Utili prospettici negativi o assenti: penalizzazione applicata sul pilastro Valutazione.")
+        flags.append("Utili negativi o assenti: penalizzazione applicata sul pilastro Valutazione.")
     else:
-        val_score = linear_score(f_pe, low=10.0, high=45.0, invert=True)
-        val_display = f"{f_pe:.1f}x"
+        val_score = linear_score(pe_used, low=10.0, high=45.0, invert=True)
 
     # 2. QUALITA' DELLA CASSA (CROCI)
     croci_val, croci_label = compute_croci(info, cf, bs)
@@ -247,7 +266,6 @@ def compute_scorecard(ticker, portfolio_tickers, bundle, mar_annual):
         corr_matrix = port_rets.corr()
         avg_corr = float(corr_matrix.loc[ticker, valid_port].mean())
 
-        # Correlazione nei giorni in cui il portafoglio equal-weight scende
         ew_port = port_rets[valid_port].mean(axis=1)
         down_days = port_rets[ew_port < 0]
         if len(down_days) > 20:
@@ -261,8 +279,8 @@ def compute_scorecard(ticker, portfolio_tickers, bundle, mar_annual):
         if down_corr > 0.75:
             flags.append(f"Alta correlazione nei ribassi ({down_corr:.2f}): rischio di crollo simultaneo col portafoglio.")
     else:
-        fit_score = 50.0
-        fit_display = "Nessun portafoglio inserito"
+        fit_score = None
+        fit_display = "Escluso (nessun portafoglio)"
 
     pillars = {
         "Valutazione": {"score": val_score, "detail": val_display},
@@ -292,14 +310,15 @@ with st.sidebar:
     ticker_input = st.text_input("Ticker da analizzare", value="NVDA", help="Es. NVDA, MSFT, ASML.AS, RACE.MI").strip().upper()
     portfolio_input = st.text_input(
         "Il tuo portafoglio attuale (separati da virgola)",
-        value="MSFT, JPM, XOM, LLY",
-        help="Usato per calcolare correlazione e downside correlation."
+        value="",
+        placeholder="Es. MSFT, JPM, XOM, LLY",
+        help="Se vuoto, Portfolio Fit viene escluso (peso 0%) e gli altri 5 pilastri vengono rinormalizzati."
     )
     mar_input = st.slider("Tasso soglia Sortino (MAR %)", 0.0, 6.0, 2.0, 0.5) / 100.0
 
     st.divider()
     st.subheader("Pesi dei 6 Pilastri")
-    st.caption("I pesi vengono normalizzati automaticamente al 100%.")
+    st.caption("I pesi dei pilastri attivi vengono normalizzati al 100%.")
     w_val = st.slider("1. Valutazione (P/E)", 0, 40, 15)
     w_cash = st.slider("2. Qualità Cassa (CROCI)", 0, 40, 20)
     w_grow = st.slider("3. Crescita & Sorprese", 0, 40, 15)
@@ -315,10 +334,8 @@ with st.sidebar:
         "Trend (Momentum)": w_mom,
         "Portfolio Fit": w_fit,
     }
-    total_w = sum(raw_weights.values()) or 1
-    weights = {k: v / total_w for k, v in raw_weights.items()}
 
-    run_btn = st.button("Analizza Titolo", type="primary", use_container_width=True)
+    st.button("Analizza Titolo", type="primary", use_container_width=True)
 
 # --- CORPO PRINCIPALE ---
 st.title("📊 Systematic Equity Scorecard")
@@ -330,7 +347,7 @@ with st.spinner(f"Scaricamento dati e bilanci per {ticker_input}..."):
     bundle = fetch_stock_bundle(ticker_input, port_list)
 
 if bundle is None:
-    st.error(f"Impossibile trovare dati validi per il ticker **{ticker_input}**. Verifica il suffisso di borsa (es. `.MI` per Milano, `.AS` per Amsterdam).")
+    st.error(f"Impossibile trovare dati validi per il ticker **{ticker_input}**. Verifica il suffisso di borsa (es. `.MI`, `.AS`).")
     st.stop()
 
 res = compute_scorecard(ticker_input, port_list, bundle, mar_input)
@@ -338,16 +355,27 @@ if res is None:
     st.error("Serie storica insufficiente (servono almeno 60 sedute di borsa).")
     st.stop()
 
-# Esclude Portfolio Fit se non c'è nessun portafoglio valido inserito
-active_weights = weights.copy()
+# Calcolo pesi effettivi (Portfolio Fit a 0% se nessun portafoglio valido)
 has_portfolio = res["corr_matrix"] is not None
-
+active_raw = raw_weights.copy()
 if not has_portfolio:
-    active_weights["Portfolio Fit"] = 0.0
-    tot_active = sum(active_weights.values()) or 1.0
-    active_weights = {k: v / tot_active for k, v in active_weights.items()}
+    active_raw["Portfolio Fit"] = 0
 
-final_score = sum(res["pillars"][k]["score"] * active_weights[k] for k in active_weights)
+total_w = sum(active_raw.values()) or 1
+active_weights = {k: v / total_w for k, v in active_raw.items()}
+
+final_score = sum(
+    res["pillars"][k]["score"] * active_weights[k]
+    for k in active_weights
+    if res["pillars"][k]["score"] is not None
+)
+
+if final_score >= 70:
+    verdict, color, sizing = "CANDIDATO FORTE", "#2EA043", "3.5% – 5.0% (Equal-weight 20-30 titoli)"
+elif final_score >= 52:
+    verdict, color, sizing = "WATCHLIST / NEUTRO", "#D29922", "0% – 2.5% (Attendere trigger o prezzo migliore)"
+else:
+    verdict, color, sizing = "SCARTATO", "#F85149", "0% (Non supera la soglia sistematica)"
 
 # --- HEADER RISULTATI ---
 c1, c2 = st.columns([1.2, 2.2], gap="large")
@@ -369,11 +397,11 @@ with c1:
         for f in res["flags"]:
             st.warning(f)
     else:
-        st.success("Nessuna criticità strutturale rilevata sui 6 pilastri.")
+        st.success("Nessuna criticità strutturale rilevata sui pilastri attivi.")
 
 with c2:
-    # Grafico Radar
-    categories = list(res["pillars"].keys())
+    # Grafico Radar (solo pilastri con score valido)
+    categories = [k for k, v in res["pillars"].items() if v["score"] is not None]
     values = [res["pillars"][k]["score"] for k in categories]
     benchmark = [70] * len(categories)
 
@@ -413,16 +441,25 @@ cols = st.columns(3)
 for idx, (k, v) in enumerate(res["pillars"].items()):
     with cols[idx % 3]:
         s = v["score"]
-        bar_color = "#2EA043" if s >= 70 else ("#D29922" if s >= 45 else "#F85149")
+        w_pct = active_weights[k] * 100.0
+        if s is None:
+            score_txt = "N/A"
+            bar_color = "#484F58"
+            bar_width = 0
+        else:
+            score_txt = f"{s:.0f}/100"
+            bar_color = "#2EA043" if s >= 70 else ("#D29922" if s >= 45 else "#F85149")
+            bar_width = s
+
         st.markdown(f"""
         <div class="pillar-box">
             <div style="display:flex; justify-content:space-between; align-items:center;">
                 <b>{k}</b>
-                <span style="color:{bar_color}; font-weight:700;">{s:.0f}/100</span>
+                <span style="color:{bar_color}; font-weight:700;">{score_txt}</span>
             </div>
-            <div class="muted" style="margin:0.25rem 0 0.5rem 0;">{v['detail']} · Peso: {weights[k]*100:.0f}%</div>
+            <div class="muted" style="margin:0.25rem 0 0.5rem 0;">{v['detail']} · Peso effettivo: {w_pct:.1f}%</div>
             <div style="background:#21262D; height:6px; border-radius:4px; overflow:hidden;">
-                <div style="width:{s}%; background:{bar_color}; height:100%;"></div>
+                <div style="width:{bar_width}%; background:{bar_color}; height:100%;"></div>
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -469,4 +506,4 @@ with g2:
         )
         st.plotly_chart(fig_corr, use_container_width=True)
     else:
-        st.info("Inserisci almeno un ticker diverso nel portafoglio a sinistra per visualizzare la matrice di correlazione.")
+        st.info("Inserisci almeno un ticker diverso nel portafoglio a sinistra per attivare il pilastro Portfolio Fit.")
