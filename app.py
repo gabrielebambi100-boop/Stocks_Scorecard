@@ -338,15 +338,16 @@ if res is None:
     st.error("Serie storica insufficiente (servono almeno 60 sedute di borsa).")
     st.stop()
 
-# Calcolo Score Finale
-final_score = sum(res["pillars"][k]["score"] * weights[k] for k in weights)
+# Esclude Portfolio Fit se non c'è nessun portafoglio valido inserito
+active_weights = weights.copy()
+has_portfolio = res["corr_matrix"] is not None
 
-if final_score >= 70:
-    verdict, color, sizing = "CANDIDATO FORTE", "#2EA043", "3.5% – 5.0% (Equal-weight 20-30 titoli)"
-elif final_score >= 52:
-    verdict, color, sizing = "WATCHLIST / NEUTRO", "#D29922", "0% – 2.5% (Attendere trigger o prezzo migliore)"
-else:
-    verdict, color, sizing = "SCARTATO", "#F85149", "0% (Non supera la soglia sistematica)"
+if not has_portfolio:
+    active_weights["Portfolio Fit"] = 0.0
+    tot_active = sum(active_weights.values()) or 1.0
+    active_weights = {k: v / tot_active for k, v in active_weights.items()}
+
+final_score = sum(res["pillars"][k]["score"] * active_weights[k] for k in active_weights)
 
 # --- HEADER RISULTATI ---
 c1, c2 = st.columns([1.2, 2.2], gap="large")
