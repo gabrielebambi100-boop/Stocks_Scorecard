@@ -61,20 +61,17 @@ st.markdown("""
 
 
 # ==========================================
-# FUNZIONI SCORECARD
+# UTILITY DI ESTRAZIONE DATI
 # ==========================================
 def linear_score(value, low, high, invert=False):
     if value is None or pd.isna(value) or np.isinf(value):
         return 50.0
-    if invert:
-        score = 100.0 * (high - value) / (high - low)
-    else:
-        score = 100.0 * (value - low) / (high - low)
+    score = 100.0 * ((high - value) / (high - low) if invert else (value - low) / (high - low))
     return float(np.clip(score, 0.0, 100.0))
 
 
 def extract_close_prices(raw_df, tickers):
-    if raw_df.empty:
+    if raw_df is None or raw_df.empty:
         return pd.DataFrame()
     if isinstance(raw_df.columns, pd.MultiIndex):
         if "Close" in raw_df.columns.get_level_values(0):
@@ -88,23 +85,46 @@ def extract_close_prices(raw_df, tickers):
     return close.dropna(how="all")
 
 
+def get_statement_row(df, candidates):
+    """Estrae una riga da un prospetto di bilancio ordinata cronologicamente (dal più vecchio al più recente)."""
+    if df is None or df.empty:
+        return pd.Series(dtype=float)
+    for name in candidates:
+        if name in df.index:
+            s = df.loc[name].dropna()
+            if not s.empty:
+                s.index = [str(c.year) if hasattr(c, "year") else str(c)[:4] for c in s.index]
+                s = s[~s.index.duplicated(keep="first")]
+                return s.sort_index()
+    return pd.Series(dtype=float)
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_stock_bundle(ticker_symbol, portfolio_tickers):
+def fetch_single_ticker_data(ticker_symbol):
+    """Scarica info, bilanci annuali, sorprese utili e serie prezzi 3Y per un singolo ticker."""
     t = yf.Ticker(ticker_symbol)
-    info = t.info or {}
+    try:
+        info = t.info or {}
+    except Exception:
+        info = {}
     if not info or ("regularMarketPrice" not in info and "currentPrice" not in info and "previousClose" not in info):
         return None
 
-    all_tickers = list(dict.fromkeys([ticker_symbol] + portfolio_tickers))
-    raw_prices = yf.download(all_tickers, period="3y", auto_adjust=True, progress=False)
-    prices = extract_close_prices(raw_prices, all_tickers)
+    raw_p = yf.download(ticker_symbol, period="3y", auto_adjust=True, progress=False)
+    prices = extract_close_prices(raw_p, [ticker_symbol])
 
     try:
+        inc = t.financials
+    except Exception:
+        inc = pd.DataFrame()
+    try:
         cf = t.cashflow
+    except Exception:
+        cf = pd.DataFrame()
+    try:
         bs = t.balance_sheet
     except Exception:
-        cf, bs = pd.DataFrame(), pd.DataFrame()
-
+        bs = pd.DataFrame()
     try:
         ed = t.earnings_dates
     except Exception:
@@ -113,43 +133,53 @@ def fetch_stock_bundle(ticker_symbol, portfolio_tickers):
     return {
         "info": info,
         "prices": prices,
+        "financials": inc,
         "cashflow": cf,
         "balance_sheet": bs,
         "earnings_dates": ed
     }
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_portfolio_prices(tickers_tuple):
+    tickers = list(tickers_tuple)
+    if not tickers:
+        return pd.DataFrame()
+    raw = yf.download(tickers, period="3y", auto_adjust=True, progress=False)
+    return extract_close_prices(raw, tickers)
+
+
+# ==========================================
+# CALCOLO METRICHE E SCORECARD
+# ==========================================
 def compute_croci(info, cf, bs):
     sector = info.get("sector", "")
     if sector == "Financial Services":
         roe = info.get("returnOnEquity")
         return (roe * 100.0 if roe is not None else None), "ROE (Settore Finanziario)"
 
-    fcf = None
-    if cf is not None and not cf.empty:
-        for key in ["Free Cash Flow", "FreeCashFlow"]:
-            if key in cf.index and not cf.loc[key].dropna().empty:
-                fcf = cf.loc[key].dropna().iloc[0]
-                break
-        if fcf is None and "Operating Cash Flow" in cf.index and "Capital Expenditure" in cf.index:
-            ocf_s = cf.loc["Operating Cash Flow"].dropna()
-            capex_s = cf.loc["Capital Expenditure"].dropna()
-            if not ocf_s.empty and not capex_s.empty:
-                fcf = ocf_s.iloc[0] + capex_s.iloc[0]
-
-    if fcf is None:
-        fcf = info.get("freeCashflow")
-
-    ic = None
-    if bs is not None and not bs.empty:
-        if "Invested Capital" in bs.index and not bs.loc["Invested Capital"].dropna().empty:
-            ic = bs.loc["Invested Capital"].dropna().iloc[0]
+    fcf_s = get_statement_row(cf, ["Free Cash Flow", "FreeCashFlow"])
+    if not fcf_s.empty:
+        fcf = float(fcf_s.iloc[-1])
+    else:
+        ocf_s = get_statement_row(cf, ["Operating Cash Flow"])
+        capex_s = get_statement_row(cf, ["Capital Expenditure"])
+        if not ocf_s.empty and not capex_s.empty:
+            fcf = float(ocf_s.iloc[-1] + capex_s.iloc[-1])
         else:
-            debt = bs.loc["Total Debt"].dropna().iloc[0] if "Total Debt" in bs.index and not bs.loc["Total Debt"].dropna().empty else 0.0
-            equity = bs.loc["Stockholders Equity"].dropna().iloc[0] if "Stockholders Equity" in bs.index and not bs.loc["Stockholders Equity"].dropna().empty else 0.0
-            cash = bs.loc["Cash And Cash Equivalents"].dropna().iloc[0] if "Cash And Cash Equivalents" in bs.index and not bs.loc["Cash And Cash Equivalents"].dropna().empty else 0.0
-            if (debt + equity - cash) > 0:
-                ic = debt + equity - cash
+            fcf = info.get("freeCashflow")
+
+    ic_s = get_statement_row(bs, ["Invested Capital"])
+    if not ic_s.empty:
+        ic = float(ic_s.iloc[-1])
+    else:
+        debt_s = get_statement_row(bs, ["Total Debt"])
+        eq_s = get_statement_row(bs, ["Stockholders Equity", "Common Stock Equity"])
+        cash_s = get_statement_row(bs, ["Cash And Cash Equivalents"])
+        debt = float(debt_s.iloc[-1]) if not debt_s.empty else 0.0
+        eq = float(eq_s.iloc[-1]) if not eq_s.empty else 0.0
+        cash = float(cash_s.iloc[-1]) if not cash_s.empty else 0.0
+        ic = (debt + eq - cash) if (debt + eq - cash) > 0 else None
 
     if fcf is not None and ic is not None and ic > 0:
         return (fcf / ic) * 100.0, "CROCI (FCF / Invested Capital)"
@@ -158,50 +188,41 @@ def compute_croci(info, cf, bs):
     return (roe * 100.0 if roe is not None else None), "ROE (Fallback)"
 
 
-def compute_scorecard(ticker, portfolio_tickers, bundle, mar_annual):
-    info = bundle["info"]
-    prices = bundle["prices"]
-    cf = bundle["cashflow"]
-    bs = bundle["balance_sheet"]
-    ed = bundle["earnings_dates"]
+def get_clean_pe(info):
+    """Restituisce (pe_usato, stringa_dettaglio, flag_anomalia)."""
+    f_pe = info.get("forwardPE")
+    t_pe = info.get("trailingPE")
+    if f_pe is not None and f_pe > 0 and t_pe is not None and t_pe > 0:
+        ratio = f_pe / t_pe
+        if ratio < 0.40 or ratio > 2.50:
+            msg = f"Anomalia Yahoo Finance: Forward P/E ({f_pe:.1f}x) diverge troppo dal Trailing P/E ({t_pe:.1f}x). Applicato il Trailing P/E."
+            return t_pe, f"Trailing {t_pe:.1f}x (Fwd {f_pe:.1f}x scartato)", msg
+        return f_pe, f"Fwd {f_pe:.1f}x | Trail {t_pe:.1f}x", None
+    if f_pe is not None and f_pe > 0:
+        return f_pe, f"Fwd {f_pe:.1f}x", None
+    if t_pe is not None and t_pe > 0:
+        return t_pe, f"Trailing {t_pe:.1f}x", None
+    return None, "N/A o Utili negativi", "Utili negativi o assenti: penalizzazione applicata sul pilastro Valutazione."
+
+
+def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, mar_annual):
+    info = single_data["info"]
+    cf = single_data["cashflow"]
+    bs = single_data["balance_sheet"]
+    ed = single_data["earnings_dates"]
 
     flags = []
 
     # 1. Valutazione
-    f_pe = info.get("forwardPE")
-    t_pe = info.get("trailingPE")
-    pe_used = None
-    val_display = "N/A o Utili negativi"
-
-    if f_pe is not None and f_pe > 0 and t_pe is not None and t_pe > 0:
-        ratio = f_pe / t_pe
-        if ratio < 0.40 or ratio > 2.50:
-            pe_used = t_pe
-            val_display = f"Trailing {t_pe:.1f}x (Fwd {f_pe:.1f}x scartato)"
-            flags.append(
-                f"Anomalia Yahoo Finance: Forward P/E ({f_pe:.1f}x) diverge troppo dal Trailing P/E ({t_pe:.1f}x). Applicato il Trailing P/E."
-            )
-        else:
-            pe_used = f_pe
-            val_display = f"Fwd {f_pe:.1f}x | Trail {t_pe:.1f}x"
-    elif f_pe is not None and f_pe > 0:
-        pe_used = f_pe
-        val_display = f"Fwd {f_pe:.1f}x"
-    elif t_pe is not None and t_pe > 0:
-        pe_used = t_pe
-        val_display = f"Trailing {t_pe:.1f}x"
-
-    if pe_used is None:
-        val_score = 15.0
-        flags.append("Utili negativi o assenti: penalizzazione applicata sul pilastro Valutazione.")
-    else:
-        val_score = linear_score(pe_used, low=10.0, high=45.0, invert=True)
+    pe_used, val_display, pe_flag = get_clean_pe(info)
+    if pe_flag:
+        flags.append(pe_flag)
+    val_score = 15.0 if pe_used is None else linear_score(pe_used, low=10.0, high=45.0, invert=True)
 
     # 2. Qualità Cassa
     croci_val, croci_label = compute_croci(info, cf, bs)
     if croci_val is None:
-        cash_score = 50.0
-        cash_display = "N/A"
+        cash_score, cash_display = 50.0, "N/A"
         flags.append("Dati di cassa incompleti: assegnato punteggio neutro (50).")
     else:
         cash_score = linear_score(croci_val, low=0.0, high=25.0, invert=False)
@@ -210,7 +231,6 @@ def compute_scorecard(ticker, portfolio_tickers, bundle, mar_annual):
     # 3. Crescita & Stime
     rev_growth = info.get("revenueGrowth")
     rev_pct = rev_growth * 100.0 if rev_growth is not None else None
-
     avg_surprise = None
     if ed is not None and not ed.empty and "Surprise(%)" in ed.columns:
         valid_surp = ed["Surprise(%)"].dropna().head(4)
@@ -219,7 +239,6 @@ def compute_scorecard(ticker, portfolio_tickers, bundle, mar_annual):
 
     s_rev = linear_score(rev_pct, low=-5.0, high=30.0) if rev_pct is not None else None
     s_surp = linear_score(avg_surprise, low=-10.0, high=15.0) if avg_surprise is not None else None
-
     if s_rev is not None and s_surp is not None:
         growth_score = 0.6 * s_rev + 0.4 * s_surp
         growth_display = f"Ricavi {rev_pct:+.1f}% | Surprise {avg_surprise:+.1f}%"
@@ -227,13 +246,13 @@ def compute_scorecard(ticker, portfolio_tickers, bundle, mar_annual):
         growth_score = s_rev
         growth_display = f"Ricavi {rev_pct:+.1f}% (Surprise N/D)"
     else:
-        growth_score = 50.0
-        growth_display = "N/A"
+        growth_score, growth_display = 50.0, "N/A"
 
     # Serie prezzi target
-    if ticker not in prices.columns or prices[ticker].dropna().shape[0] < 60:
+    p_df = single_data["prices"]
+    if p_df.empty or ticker not in p_df.columns or p_df[ticker].dropna().shape[0] < 60:
         return None
-    s_price = prices[ticker].dropna()
+    s_price = p_df[ticker].dropna()
     rets = s_price.pct_change().dropna()
 
     # 4. Rischio (Sortino)
@@ -245,51 +264,42 @@ def compute_scorecard(ticker, portfolio_tickers, bundle, mar_annual):
 
     cum = (1.0 + rets).cumprod()
     max_dd = float((cum / cum.cummax() - 1.0).min() * 100.0)
-
     risk_score = linear_score(sortino, low=0.0, high=2.2, invert=False)
     risk_display = f"Sortino {sortino:.2f} | MaxDD {max_dd:.1f}%"
     if max_dd < -40.0:
         flags.append(f"Drawdown storico severo ({max_dd:.1f}% negli ultimi 3 anni): valutare size ridotta.")
 
     # 5. Trend (Momentum)
-    if len(s_price) >= 252:
-        mom_12_1 = (s_price.iloc[-21] / s_price.iloc[-252] - 1.0) * 100.0
-    else:
-        mom_12_1 = (s_price.iloc[-1] / s_price.iloc[0] - 1.0) * 100.0
-
+    mom_12_1 = ((s_price.iloc[-21] / s_price.iloc[-252]) - 1.0) * 100.0 if len(s_price) >= 252 else ((s_price.iloc[-1] / s_price.iloc[0]) - 1.0) * 100.0
     sma200 = s_price.rolling(200).mean().iloc[-1] if len(s_price) >= 200 else s_price.mean()
     dist_sma = (s_price.iloc[-1] / sma200 - 1.0) * 100.0
 
-    s_mom = linear_score(mom_12_1, low=-15.0, high=50.0)
-    s_sma = linear_score(dist_sma, low=-15.0, high=25.0)
-    trend_score = 0.7 * s_mom + 0.3 * s_sma
+    trend_score = 0.7 * linear_score(mom_12_1, low=-15.0, high=50.0) + 0.3 * linear_score(dist_sma, low=-15.0, high=25.0)
     trend_display = f"Mom 12-1M {mom_12_1:+.1f}% | vs SMA200 {dist_sma:+.1f}%"
     if dist_sma < 0:
         flags.append("Prezzo sotto la media mobile a 200 giorni: trend primario debole.")
 
     # 6. Portfolio Fit
-    valid_port = [p for p in portfolio_tickers if p in prices.columns and p != ticker]
+    valid_port = [p for p in portfolio_tickers if p in port_prices.columns and p != ticker]
     corr_matrix = None
-    if valid_port:
-        port_rets = prices[[ticker] + valid_port].pct_change().dropna()
-        corr_matrix = port_rets.corr()
-        avg_corr = float(corr_matrix.loc[ticker, valid_port].mean())
+    if valid_port and ticker in port_prices.columns:
+        port_rets = port_prices[[ticker] + valid_port].pct_change().dropna()
+        if len(port_rets) > 30:
+            corr_matrix = port_rets.corr()
+            avg_corr = float(corr_matrix.loc[ticker, valid_port].mean())
+            ew_port = port_rets[valid_port].mean(axis=1)
+            down_days = port_rets[ew_port < 0]
+            down_corr = float(down_days.corr().loc[ticker, valid_port].mean()) if len(down_days) > 20 else avg_corr
 
-        ew_port = port_rets[valid_port].mean(axis=1)
-        down_days = port_rets[ew_port < 0]
-        if len(down_days) > 20:
-            down_corr = float(down_days.corr().loc[ticker, valid_port].mean())
+            blended_corr = 0.4 * avg_corr + 0.6 * down_corr
+            fit_score = linear_score(blended_corr, low=0.10, high=0.85, invert=True)
+            fit_display = f"Corr {avg_corr:.2f} | Downside {down_corr:.2f}"
+            if down_corr > 0.75:
+                flags.append(f"Alta correlazione nei ribassi ({down_corr:.2f}): rischio di crollo simultaneo col portafoglio.")
         else:
-            down_corr = avg_corr
-
-        blended_corr = 0.4 * avg_corr + 0.6 * down_corr
-        fit_score = linear_score(blended_corr, low=0.10, high=0.85, invert=True)
-        fit_display = f"Corr {avg_corr:.2f} | Downside {down_corr:.2f}"
-        if down_corr > 0.75:
-            flags.append(f"Alta correlazione nei ribassi ({down_corr:.2f}): rischio di crollo simultaneo col portafoglio.")
+            fit_score, fit_display = None, "Storico insufficiente"
     else:
-        fit_score = None
-        fit_display = "Escluso (nessun portafoglio)"
+        fit_score, fit_display = None, "Escluso (nessun portafoglio)"
 
     pillars = {
         "Valutazione": {"score": val_score, "detail": val_display},
@@ -303,9 +313,16 @@ def compute_scorecard(ticker, portfolio_tickers, bundle, mar_annual):
     return {
         "pillars": pillars,
         "flags": flags,
-        "cum_returns": cum,
         "drawdown": (cum / cum.cummax() - 1.0) * 100.0,
         "corr_matrix": corr_matrix,
+        "raw": {
+            "pe": pe_used,
+            "croci": croci_val,
+            "rev_growth": rev_pct,
+            "sortino": sortino,
+            "max_dd": max_dd,
+            "mom_12_1": mom_12_1
+        },
         "name": info.get("shortName", ticker),
         "sector": info.get("sector", "N/A"),
         "currency": info.get("currency", ""),
@@ -314,170 +331,62 @@ def compute_scorecard(ticker, portfolio_tickers, bundle, mar_annual):
 
 
 # ==========================================
-# FUNZIONI BACKTEST WALK-FORWARD (IS / OOS)
+# FUNZIONI REVERSE DCF & PORTAFOGLIO
 # ==========================================
-@st.cache_data(ttl=3600, show_spinner=False)
-def download_backtest_prices(tickers, start_str):
-    raw = yf.download(tickers, start=start_str, auto_adjust=True, progress=False)
-    prices = extract_close_prices(raw, tickers)
-    return prices.dropna()
-
-
-def compute_signals_at_date(prices_slice):
-    rets = prices_slice.pct_change().dropna()
-    if len(rets) < 252:
+def solve_implied_fcf_growth(market_cap, base_fcf, wacc, term_g, years=10):
+    """Trova tramite bisezione il CAGR del FCF implicito nel Market Cap attuale."""
+    if market_cap is None or base_fcf is None or market_cap <= 0 or base_fcf <= 0 or wacc <= term_g:
         return None
 
-    win_rets = rets.iloc[-252:]
-    win_prices = prices_slice.iloc[-253:]
+    def dcf_value(g):
+        pv = sum(base_fcf * ((1.0 + g) ** t) / ((1.0 + wacc) ** t) for t in range(1, years + 1))
+        tv = (base_fcf * ((1.0 + g) ** years) * (1.0 + term_g)) / (wacc - term_g)
+        return pv + tv / ((1.0 + wacc) ** years)
 
-    ann_ret = (1.0 + win_rets.mean()) ** 252 - 1.0
-    down_diff = np.minimum(0.0, win_rets)
-    down_dev = np.sqrt((down_diff ** 2).mean()) * np.sqrt(252)
-    sortino = ann_ret / down_dev.replace(0, np.nan)
+    lo, hi = -0.35, 1.00
+    if dcf_value(lo) > market_cap:
+        return lo
+    if dcf_value(hi) < market_cap:
+        return hi
 
-    mom_12_1 = (win_prices.iloc[-22] / win_prices.iloc[0]) - 1.0
-
-    ew_mkt = win_rets.mean(axis=1)
-    down_days = win_rets[ew_mkt < 0]
-    down_corr = down_days.corrwith(ew_mkt.loc[down_days.index])
-    low_down_corr = -down_corr
-
-    df = pd.DataFrame({
-        "sortino": sortino,
-        "momentum": mom_12_1,
-        "low_down_corr": low_down_corr
-    })
-    return df.rank(pct=True)
-
-
-def build_weight_grid(step=0.05, w_min=0.10, w_max=0.60):
-    grid = []
-    vals = np.round(np.arange(w_min, w_max + 1e-9, step), 2)
-    for w1 in vals:
-        for w2 in vals:
-            w3 = round(1.0 - w1 - w2, 2)
-            if w_min <= w3 <= w_max:
-                grid.append((w1, w2, w3))
-    return grid
-
-
-def simulate_period(signals_dict, q_returns, dates, weights, top_n, tx_bps, prev_holdings=None):
-    w_s, w_m, w_c = weights
-    port_rets = []
-    holdings = prev_holdings if prev_holdings is not None else set()
-
-    for dt in dates:
-        sig = signals_dict[dt]
-        composite = w_s * sig["sortino"] + w_m * sig["momentum"] + w_c * sig["low_down_corr"]
-        selected = set(composite.nlargest(top_n).index)
-
-        if not holdings:
-            turnover = 1.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if dcf_value(mid) < market_cap:
+            lo = mid
         else:
-            changed = len(selected - holdings)
-            turnover = changed / top_n
-
-        gross_ret = q_returns.loc[dt, list(selected)].mean()
-        net_ret = gross_ret - turnover * (tx_bps / 10000.0) * 2.0
-        port_rets.append(net_ret)
-        holdings = selected
-
-    return pd.Series(port_rets, index=dates), holdings
+            hi = mid
+    return 0.5 * (lo + hi)
 
 
-def calc_perf_metrics(q_series):
-    n_years = len(q_series) / 4.0
-    cum = (1.0 + q_series).prod()
-    cagr = cum ** (1.0 / n_years) - 1.0 if n_years > 0 else 0.0
-    vol = q_series.std() * np.sqrt(4)
-    sharpe = (q_series.mean() * 4) / vol if vol > 0 else 0.0
+def portfolio_stats(rets_df, weights_arr, mar_annual):
+    port_r = rets_df.values @ weights_arr
+    ann_ret = (1.0 + port_r.mean()) ** 252 - 1.0
+    ann_vol = port_r.std() * np.sqrt(252)
 
-    down = np.minimum(0.0, q_series)
-    down_vol = np.sqrt((down ** 2).mean()) * np.sqrt(4)
-    sortino = (q_series.mean() * 4) / down_vol if down_vol > 0 else 0.0
+    mar_d = (1.0 + mar_annual) ** (1.0 / 252.0) - 1.0
+    down_d = np.minimum(0.0, port_r - mar_d)
+    down_vol = np.sqrt(np.mean(down_d ** 2)) * np.sqrt(252)
+    sortino = (ann_ret - mar_annual) / down_vol if down_vol > 0 else 0.0
 
-    eq = (1.0 + q_series).cumprod()
-    max_dd = (eq / eq.cummax() - 1.0).min()
-    return {
-        "CAGR": f"{cagr*100:.2f}%",
-        "Volatilità": f"{vol*100:.2f}%",
-        "Sharpe": f"{sharpe:.2f}",
-        "Sortino": f"{sortino:.2f}",
-        "Max Drawdown": f"{max_dd*100:.2f}%"
-    }
+    eq = pd.Series((1.0 + port_r).cumprod(), index=rets_df.index)
+    dd = (eq / eq.cummax() - 1.0) * 100.0
+    max_dd = float(dd.min())
 
-
-def run_walk_forward_engine(tickers, start_str, top_n, is_q, oos_q, tx_bps):
-    prices = download_backtest_prices(tickers, start_str)
-    if prices.empty or len(prices) < 500 or prices.shape[1] < top_n + 1:
-        return None
-
-    q_prices = prices.resample("QE").last()
-    rebal_dates = sorted(list(dict.fromkeys([prices.loc[:d].index[-1] for d in q_prices.index])))
-
-    q_rets_list, valid_dates = [], []
-    signals_dict = {}
-
-    for i in range(len(rebal_dates) - 1):
-        dt, dt_next = rebal_dates[i], rebal_dates[i + 1]
-        sig = compute_signals_at_date(prices.loc[:dt])
-        if sig is not None:
-            signals_dict[dt] = sig
-            q_rets_list.append((prices.loc[dt_next] / prices.loc[dt]) - 1.0)
-            valid_dates.append(dt)
-
-    if len(valid_dates) < is_q + oos_q:
-        return None
-
-    q_returns = pd.DataFrame(q_rets_list, index=valid_dates)
-    grid = build_weight_grid()
-
-    oos_list, fold_logs = [], []
-    current_holdings = None
-
-    idx = is_q
-    while idx + oos_q <= len(valid_dates):
-        is_dates = valid_dates[idx - is_q:idx]
-        oos_dates = valid_dates[idx:idx + oos_q]
-
-        best_sharpe, best_w = -np.inf, (1/3, 1/3, 1/3)
-        for w in grid:
-            r_is, _ = simulate_period(signals_dict, q_returns, is_dates, w, top_n, tx_bps)
-            std = r_is.std()
-            sharpe = (r_is.mean() / std) if std > 0 else -np.inf
-            if sharpe > best_sharpe:
-                best_sharpe, best_w = sharpe, w
-
-        r_oos, current_holdings = simulate_period(
-            signals_dict, q_returns, oos_dates, best_w, top_n, tx_bps, current_holdings
-        )
-        oos_list.append(r_oos)
-        fold_logs.append({
-            "Finestra OOS": f"{oos_dates[0].strftime('%Y-%m')} → {oos_dates[-1].strftime('%Y-%m')}",
-            "Peso Sortino": best_w[0],
-            "Peso Momentum": best_w[1],
-            "Peso LowCorr": best_w[2],
-            "Rendimento OOS": f"{((1 + r_oos).prod() - 1)*100:+.1f}%"
-        })
-        idx += oos_q
-
-    oos_wf = pd.concat(oos_list)
-    oos_bench = q_returns.loc[oos_wf.index].mean(axis=1)
-    oos_static, _ = simulate_period(
-        signals_dict, q_returns, list(oos_wf.index), (1/3, 1/3, 1/3), top_n, tx_bps
-    )
+    # Contributo percentuale al rischio di ciascun asset
+    cov_ann = rets_df.cov().values * 252.0
+    port_var = float(weights_arr.T @ cov_ann @ weights_arr)
+    port_sigma = np.sqrt(port_var) if port_var > 0 else 1e-9
+    mrc = (cov_ann @ weights_arr) / port_sigma
+    rc_pct = (weights_arr * mrc) / port_sigma * 100.0
 
     return {
-        "wf": oos_wf,
-        "static": oos_static,
-        "bench": oos_bench,
-        "folds": pd.DataFrame(fold_logs),
-        "metrics": pd.DataFrame({
-            "Walk-Forward OOS": calc_perf_metrics(oos_wf),
-            "Statico 33/33/33": calc_perf_metrics(oos_static),
-            "Benchmark Equal-Weight": calc_perf_metrics(oos_bench)
-        })
+        "ann_ret": ann_ret * 100.0,
+        "ann_vol": ann_vol * 100.0,
+        "sortino": sortino,
+        "max_dd": max_dd,
+        "equity": eq * 100.0,
+        "drawdown": dd,
+        "rc_pct": pd.Series(rc_pct, index=rets_df.columns)
     }
 
 
@@ -489,9 +398,9 @@ with st.sidebar:
     ticker_input = st.text_input("Ticker da analizzare", value="NVDA", help="Es. NVDA, MSFT, ASML.AS, RACE.MI").strip().upper()
     portfolio_input = st.text_input(
         "Il tuo portafoglio attuale (separati da virgola)",
-        value="",
-        placeholder="Es. MSFT, JPM, XOM, LLY",
-        help="Se vuoto, Portfolio Fit va a 0% e gli altri 5 pilastri vengono rinormalizzati."
+        value="MSFT, JPM, XOM, LLY",
+        placeholder="Lascia vuoto per escludere Portfolio Fit",
+        help="Usato per Portfolio Fit e per il simulatore Prima/Dopo."
     )
     mar_input = st.slider("Tasso soglia Sortino (MAR %)", 0.0, 6.0, 2.0, 0.5) / 100.0
 
@@ -499,7 +408,7 @@ with st.sidebar:
 
     st.divider()
     st.subheader("Pesi Standard (Bloccati)")
-    st.caption("Pesi fissi del framework per evitare bias discrezionali.")
+    st.caption("Pesi fissi del framework per evitare scelte discrezionali.")
     weights_df = pd.DataFrame({
         "Pilastro": list(STANDARD_WEIGHTS.keys()),
         "Peso": [f"{int(v*100)}%" for v in STANDARD_WEIGHTS.values()]
@@ -508,252 +417,521 @@ with st.sidebar:
 
 
 # ==========================================
-# CORPO PRINCIPALE CON TAB
+# CARICAMENTO DATI TITOLO TARGET
 # ==========================================
 st.title("📊 Systematic Equity Scorecard")
-tab_scorecard, tab_backtest = st.tabs(["📊 Scorecard Titolo", "📈 Backtest Walk-Forward (IS/OOS)"])
 
-# ------------------------------------------
+port_list = [p.strip().upper() for p in portfolio_input.split(",") if p.strip()]
+all_for_port = tuple(dict.fromkeys([ticker_input] + port_list))
+
+with st.spinner(f"Scaricamento dati e bilanci per {ticker_input}..."):
+    single_data = fetch_single_ticker_data(ticker_input)
+    port_prices = fetch_portfolio_prices(all_for_port) if port_list else pd.DataFrame()
+
+tab_score, tab_fin, tab_port, tab_peer = st.tabs([
+    "📊 Scorecard Titolo",
+    "📑 Bilanci & Reverse DCF",
+    "⚖️ Impatto Portafoglio",
+    "🔍 Screener Peer Group"
+])
+
+res = compute_scorecard(ticker_input, port_list, single_data, port_prices, mar_input) if single_data else None
+
+
+# ==========================================
 # TAB 1: SCORECARD TITOLO
-# ------------------------------------------
-with tab_scorecard:
-    port_list = [p.strip().upper() for p in portfolio_input.split(",") if p.strip()]
-
-    with st.spinner(f"Scaricamento dati e bilanci per {ticker_input}..."):
-        bundle = fetch_stock_bundle(ticker_input, port_list)
-
-    if bundle is None:
+# ==========================================
+with tab_score:
+    if single_data is None:
         st.error(f"Impossibile trovare dati validi per **{ticker_input}**. Verifica il suffisso di borsa (es. `.MI`, `.AS`).")
+    elif res is None:
+        st.error("Serie storica insufficiente (servono almeno 60 sedute di borsa).")
     else:
-        res = compute_scorecard(ticker_input, port_list, bundle, mar_input)
-        if res is None:
-            st.error("Serie storica insufficiente (servono almeno 60 sedute di borsa).")
+        has_portfolio = res["corr_matrix"] is not None
+        active_raw = STANDARD_WEIGHTS.copy()
+        if not has_portfolio:
+            active_raw["Portfolio Fit"] = 0.0
+
+        total_w = sum(active_raw.values()) or 1.0
+        active_weights = {k: v / total_w for k, v in active_raw.items()}
+
+        final_score = sum(
+            res["pillars"][k]["score"] * active_weights[k]
+            for k in active_weights
+            if res["pillars"][k]["score"] is not None
+        )
+
+        if final_score >= 70:
+            verdict, color, sizing = "CANDIDATO FORTE", "#2EA043", "3.5% – 5.0% (Equal-weight 20-30 titoli)"
+        elif final_score >= 52:
+            verdict, color, sizing = "WATCHLIST / NEUTRO", "#D29922", "0% – 2.5% (Attendere trigger o prezzo migliore)"
         else:
-            has_portfolio = res["corr_matrix"] is not None
-            active_raw = STANDARD_WEIGHTS.copy()
-            if not has_portfolio:
-                active_raw["Portfolio Fit"] = 0.0
+            verdict, color, sizing = "SCARTATO", "#F85149", "0% (Non supera la soglia sistematica)"
 
-            total_w = sum(active_raw.values()) or 1.0
-            active_weights = {k: v / total_w for k, v in active_raw.items()}
+        c1, c2 = st.columns([1.2, 2.2], gap="large")
+        with c1:
+            st.markdown(f"""
+            <div class="score-card">
+                <div class="muted">{res['name']} ({ticker_input}) · {res['sector']}</div>
+                <div class="score-value" style="color: {color};">{final_score:.1f}<span style="font-size:1.3rem; color:#8B949E;">/100</span></div>
+                <div class="verdict-badge" style="background-color:{color}22; color:{color}; border: 1px solid {color};">{verdict}</div>
+                <div class="muted" style="margin-top:0.9rem;">Prezzo attuale: <b>{res['price']:.2f} {res['currency']}</b></div>
+                <div class="muted" style="margin-top:0.3rem;">Position Sizing suggerito: <b>{sizing}</b></div>
+            </div>
+            """, unsafe_allow_html=True)
 
-            final_score = sum(
-                res["pillars"][k]["score"] * active_weights[k]
-                for k in active_weights
-                if res["pillars"][k]["score"] is not None
-            )
-
-            if final_score >= 70:
-                verdict, color, sizing = "CANDIDATO FORTE", "#2EA043", "3.5% – 5.0% (Equal-weight 20-30 titoli)"
-            elif final_score >= 52:
-                verdict, color, sizing = "WATCHLIST / NEUTRO", "#D29922", "0% – 2.5% (Attendere trigger o prezzo migliore)"
+            st.write("")
+            if res["flags"]:
+                st.subheader("⚠️ Flag Diagnostici")
+                for f in res["flags"]:
+                    st.warning(f)
             else:
-                verdict, color, sizing = "SCARTATO", "#F85149", "0% (Non supera la soglia sistematica)"
+                st.success("Nessuna criticità strutturale rilevata sui pilastri attivi.")
 
-            c1, c2 = st.columns([1.2, 2.2], gap="large")
-            with c1:
+        with c2:
+            categories = [k for k, v in res["pillars"].items() if v["score"] is not None]
+            values = [res["pillars"][k]["score"] for k in categories]
+            benchmark = [70] * len(categories)
+
+            fig_radar = go.Figure()
+            fig_radar.add_trace(go.Scatterpolar(
+                r=benchmark + [benchmark[0]],
+                theta=categories + [categories[0]],
+                fill="none",
+                name="Soglia Target (70)",
+                line=dict(color="#8B949E", dash="dash", width=1.5)
+            ))
+            fig_radar.add_trace(go.Scatterpolar(
+                r=values + [values[0]],
+                theta=categories + [categories[0]],
+                fill="toself",
+                name=ticker_input,
+                line=dict(color=color, width=2.5),
+                fillcolor=f"rgba({int(color[1:3],16)}, {int(color[3:5],16)}, {int(color[5:7],16)}, 0.25)"
+            ))
+            fig_radar.update_layout(
+                polar=dict(
+                    bgcolor="#0D1117",
+                    radialaxis=dict(visible=True, range=[0, 100], gridcolor="#30363D", tickfont=dict(color="#8B949E")),
+                    angularaxis=dict(gridcolor="#30363D", tickfont=dict(color="#E6EDF3", size=12))
+                ),
+                paper_bgcolor="rgba(0,0,0,0)",
+                font=dict(color="#E6EDF3"),
+                legend=dict(orientation="h", yanchor="bottom", y=1.05, xanchor="center", x=0.5),
+                margin=dict(l=40, r=40, t=40, b=20),
+                height=370
+            )
+            st.plotly_chart(fig_radar, use_container_width=True)
+
+        st.subheader("Dettaglio dei 6 Pilastri")
+        cols = st.columns(3)
+        for idx, (k, v) in enumerate(res["pillars"].items()):
+            with cols[idx % 3]:
+                s = v["score"]
+                w_pct = active_weights[k] * 100.0
+                if s is None:
+                    score_txt, bar_color, bar_width = "N/A", "#484F58", 0
+                else:
+                    score_txt = f"{s:.0f}/100"
+                    bar_color = "#2EA043" if s >= 70 else ("#D29922" if s >= 45 else "#F85149")
+                    bar_width = s
+
                 st.markdown(f"""
-                <div class="score-card">
-                    <div class="muted">{res['name']} ({ticker_input}) · {res['sector']}</div>
-                    <div class="score-value" style="color: {color};">{final_score:.1f}<span style="font-size:1.3rem; color:#8B949E;">/100</span></div>
-                    <div class="verdict-badge" style="background-color:{color}22; color:{color}; border: 1px solid {color};">{verdict}</div>
-                    <div class="muted" style="margin-top:0.9rem;">Prezzo attuale: <b>{res['price']:.2f} {res['currency']}</b></div>
-                    <div class="muted" style="margin-top:0.3rem;">Position Sizing suggerito: <b>{sizing}</b></div>
+                <div class="pillar-box">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                        <b>{k}</b>
+                        <span style="color:{bar_color}; font-weight:700;">{score_txt}</span>
+                    </div>
+                    <div class="muted" style="margin:0.25rem 0 0.5rem 0;">{v['detail']} · Peso effettivo: {w_pct:.1f}%</div>
+                    <div style="background:#21262D; height:6px; border-radius:4px; overflow:hidden;">
+                        <div style="width:{bar_width}%; background:{bar_color}; height:100%;"></div>
+                    </div>
                 </div>
                 """, unsafe_allow_html=True)
 
-                st.write("")
-                if res["flags"]:
-                    st.subheader("⚠️ Flag Diagnostici")
-                    for f in res["flags"]:
-                        st.warning(f)
-                else:
-                    st.success("Nessuna criticità strutturale rilevata sui pilastri attivi.")
+        st.divider()
+        g1, g2 = st.columns(2, gap="large")
+        with g1:
+            st.subheader("Profilo di Drawdown (3 Anni)")
+            fig_dd = go.Figure()
+            fig_dd.add_trace(go.Scatter(
+                x=res["drawdown"].index,
+                y=res["drawdown"].values,
+                fill="tozeroy",
+                line=dict(color="#F85149", width=1.5),
+                fillcolor="rgba(248, 81, 73, 0.2)",
+                name="Drawdown %"
+            ))
+            fig_dd.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="#0D1117",
+                yaxis_title="Drawdown (%)",
+                margin=dict(l=10, r=10, t=10, b=10),
+                height=320
+            )
+            st.plotly_chart(fig_dd, use_container_width=True)
 
-            with c2:
-                categories = [k for k, v in res["pillars"].items() if v["score"] is not None]
-                values = [res["pillars"][k]["score"] for k in categories]
-                benchmark = [70] * len(categories)
-
-                fig_radar = go.Figure()
-                fig_radar.add_trace(go.Scatterpolar(
-                    r=benchmark + [benchmark[0]],
-                    theta=categories + [categories[0]],
-                    fill="none",
-                    name="Soglia Target (70)",
-                    line=dict(color="#8B949E", dash="dash", width=1.5)
-                ))
-                fig_radar.add_trace(go.Scatterpolar(
-                    r=values + [values[0]],
-                    theta=categories + [categories[0]],
-                    fill="toself",
-                    name=ticker_input,
-                    line=dict(color=color, width=2.5),
-                    fillcolor=f"rgba({int(color[1:3],16)}, {int(color[3:5],16)}, {int(color[5:7],16)}, 0.25)"
-                ))
-                fig_radar.update_layout(
-                    polar=dict(
-                        bgcolor="#0D1117",
-                        radialaxis=dict(visible=True, range=[0, 100], gridcolor="#30363D", tickfont=dict(color="#8B949E")),
-                        angularaxis=dict(gridcolor="#30363D", tickfont=dict(color="#E6EDF3", size=12))
-                    ),
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    font=dict(color="#E6EDF3"),
-                    legend=dict(orientation="h", yanchor="bottom", y=1.05, xanchor="center", x=0.5),
-                    margin=dict(l=40, r=40, t=40, b=20),
-                    height=370
+        with g2:
+            st.subheader("Matrice di Correlazione col Portafoglio")
+            if res["corr_matrix"] is not None:
+                fig_corr = px.imshow(
+                    res["corr_matrix"],
+                    text_auto=".2f",
+                    color_continuous_scale="RdBu_r",
+                    zmin=-1, zmax=1
                 )
-                st.plotly_chart(fig_radar, use_container_width=True)
-
-            st.subheader("Dettaglio dei 6 Pilastri")
-            cols = st.columns(3)
-            for idx, (k, v) in enumerate(res["pillars"].items()):
-                with cols[idx % 3]:
-                    s = v["score"]
-                    w_pct = active_weights[k] * 100.0
-                    if s is None:
-                        score_txt, bar_color, bar_width = "N/A", "#484F58", 0
-                    else:
-                        score_txt = f"{s:.0f}/100"
-                        bar_color = "#2EA043" if s >= 70 else ("#D29922" if s >= 45 else "#F85149")
-                        bar_width = s
-
-                    st.markdown(f"""
-                    <div class="pillar-box">
-                        <div style="display:flex; justify-content:space-between; align-items:center;">
-                            <b>{k}</b>
-                            <span style="color:{bar_color}; font-weight:700;">{score_txt}</span>
-                        </div>
-                        <div class="muted" style="margin:0.25rem 0 0.5rem 0;">{v['detail']} · Peso effettivo: {w_pct:.1f}%</div>
-                        <div style="background:#21262D; height:6px; border-radius:4px; overflow:hidden;">
-                            <div style="width:{bar_width}%; background:{bar_color}; height:100%;"></div>
-                        </div>
-                    </div>
-                    """, unsafe_allow_html=True)
-
-            st.divider()
-            g1, g2 = st.columns(2, gap="large")
-            with g1:
-                st.subheader("Profilo di Drawdown (3 Anni)")
-                fig_dd = go.Figure()
-                fig_dd.add_trace(go.Scatter(
-                    x=res["drawdown"].index,
-                    y=res["drawdown"].values,
-                    fill="tozeroy",
-                    line=dict(color="#F85149", width=1.5),
-                    fillcolor="rgba(248, 81, 73, 0.2)",
-                    name="Drawdown %"
-                ))
-                fig_dd.update_layout(
+                fig_corr.update_layout(
                     template="plotly_dark",
                     paper_bgcolor="rgba(0,0,0,0)",
-                    plot_bgcolor="#0D1117",
-                    yaxis_title="Drawdown (%)",
                     margin=dict(l=10, r=10, t=10, b=10),
                     height=320
                 )
-                st.plotly_chart(fig_dd, use_container_width=True)
+                st.plotly_chart(fig_corr, use_container_width=True)
+            else:
+                st.info("Inserisci almeno un ticker diverso nel portafoglio a sinistra per attivare Portfolio Fit.")
 
-            with g2:
-                st.subheader("Matrice di Correlazione col Portafoglio")
-                if res["corr_matrix"] is not None:
-                    fig_corr = px.imshow(
-                        res["corr_matrix"],
-                        text_auto=".2f",
-                        color_continuous_scale="RdBu_r",
-                        zmin=-1, zmax=1
-                    )
-                    fig_corr.update_layout(
-                        template="plotly_dark",
-                        paper_bgcolor="rgba(0,0,0,0)",
-                        margin=dict(l=10, r=10, t=10, b=10),
-                        height=320
-                    )
-                    st.plotly_chart(fig_corr, use_container_width=True)
-                else:
-                    st.info("Inserisci almeno un ticker diverso nel portafoglio a sinistra per attivare Portfolio Fit.")
 
-# ------------------------------------------
-# TAB 2: BACKTEST WALK-FORWARD (IS / OOS)
-# ------------------------------------------
-with tab_backtest:
-    st.subheader("Validazione Rolling In-Sample / Out-of-Sample")
-    st.info(
-        "Per evitare il **look-ahead bias** (Yahoo Finance non fornisce bilanci storici Point-in-Time), "
-        "questo backtest valida i **3 pilastri basati sui prezzi** (Sortino 1Y, Momentum 12-1M, Low Downside Correlation) "
-        "con ranking cross-sectional in percentili e ribilanciamento trimestrale netto di costi."
-    )
-
-    b1, b2, b3, b4 = st.columns([2.2, 1, 1, 1])
-    with b1:
-        bt_universe_str = st.text_input(
-            "Universo di test (default: 9 settori USA, zero survivorship bias)",
-            value="XLK, XLF, XLV, XLE, XLI, XLY, XLP, XLU, XLB"
-        )
-    with b2:
-        bt_start = st.text_input("Data inizio", value="2005-01-01")
-    with b3:
-        bt_top_n = st.number_input("Top N asset", min_value=1, max_value=10, value=3)
-    with b4:
-        bt_tx_bps = st.number_input("Costi (bps per lato)", min_value=0, max_value=100, value=15)
-
-    w1, w2, w3 = st.columns([1, 1, 1.5])
-    with w1:
-        bt_is_q = st.slider("Finestra In-Sample (trimestri)", 4, 24, 12, 4)
-    with w2:
-        bt_oos_q = st.slider("Finestra Out-of-Sample (trimestri)", 1, 8, 4, 1)
-    with w3:
-        st.write("")
-        st.write("")
-        run_bt = st.button("🚀 Esegui Backtest Walk-Forward", type="primary", use_container_width=True)
-
-    if run_bt:
-        bt_tickers = [t.strip().upper() for t in bt_universe_str.split(",") if t.strip()]
-        with st.spinner("Download serie storiche ed esecuzione Walk-Forward Optimization..."):
-            bt_res = run_walk_forward_engine(bt_tickers, bt_start, int(bt_top_n), int(bt_is_q), int(bt_oos_q), int(bt_tx_bps))
-
-        if bt_res is None:
-            st.error("Dati insufficienti per eseguire il backtest. Controlla i ticker, la data di inizio o riduci le finestre IS/OOS.")
-        else:
-            st.subheader("Confronto Metriche Out-of-Sample (Netti di Costi)")
-            st.dataframe(bt_res["metrics"], use_container_width=True)
-
-            # Equity Curve
-            eq_wf = (1.0 + bt_res["wf"]).cumprod() * 100
-            eq_static = (1.0 + bt_res["static"]).cumprod() * 100
-            eq_bench = (1.0 + bt_res["bench"]).cumprod() * 100
-
-            fig_eq = go.Figure()
-            fig_eq.add_trace(go.Scatter(x=eq_wf.index, y=eq_wf.values, name="Walk-Forward OOS (Ottimizzato)", line=dict(color="#2EA043", width=2.5)))
-            fig_eq.add_trace(go.Scatter(x=eq_static.index, y=eq_static.values, name="Statico 33/33/33 (OOS)", line=dict(color="#58A6FF", width=2)))
-            fig_eq.add_trace(go.Scatter(x=eq_bench.index, y=eq_bench.values, name="Benchmark Equal-Weight", line=dict(color="#8B949E", dash="dash", width=1.8)))
-            fig_eq.update_layout(
-                title="Crescita di 100$ Out-of-Sample (Scala Logaritmica)",
-                yaxis_type="log",
-                template="plotly_dark",
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="#0D1117",
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5),
-                height=400
-            )
-            st.plotly_chart(fig_eq, use_container_width=True)
-
-            # Drawdown Comparison
-            dd_wf = (eq_wf / eq_wf.cummax() - 1.0) * 100
-            dd_bench = (eq_bench / eq_bench.cummax() - 1.0) * 100
-            fig_bt_dd = go.Figure()
-            fig_bt_dd.add_trace(go.Scatter(x=dd_wf.index, y=dd_wf.values, name="Walk-Forward OOS", line=dict(color="#F85149", width=1.8), fill="tozeroy", fillcolor="rgba(248,81,73,0.15)"))
-            fig_bt_dd.add_trace(go.Scatter(x=dd_bench.index, y=dd_bench.values, name="Benchmark EW", line=dict(color="#8B949E", dash="dash", width=1.5)))
-            fig_bt_dd.update_layout(
-                title="Confronto Drawdown Out-of-Sample (%)",
-                template="plotly_dark",
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="#0D1117",
-                height=300
-            )
-            st.plotly_chart(fig_bt_dd, use_container_width=True)
-
-            st.subheader("Stabilità dei Pesi Ottimizzati per Finestra Rolling")
-            st.dataframe(bt_res["folds"], hide_index=True, use_container_width=True)
+# ==========================================
+# TAB 2: RADIOGRAFIA BILANCI & REVERSE DCF
+# ==========================================
+with tab_fin:
+    if single_data is None:
+        st.warning("Seleziona un ticker valido nella sidebar.")
     else:
-        st.info("Inserisci almeno un ticker diverso nel portafoglio a sinistra per attivare il pilastro Portfolio Fit.")
+        inc = single_data["financials"]
+        cf = single_data["cashflow"]
+        bs = single_data["balance_sheet"]
+        info = single_data["info"]
+
+        rev_s = get_statement_row(inc, ["Total Revenue", "Operating Revenue"])
+        opinc_s = get_statement_row(inc, ["Operating Income", "EBIT"])
+        ni_s = get_statement_row(inc, ["Net Income", "Net Income Common Stockholders"])
+        ebitda_s = get_statement_row(inc, ["EBITDA", "Normalized EBITDA"])
+
+        fcf_s = get_statement_row(cf, ["Free Cash Flow", "FreeCashFlow"])
+        if fcf_s.empty:
+            ocf_s = get_statement_row(cf, ["Operating Cash Flow"])
+            capex_s = get_statement_row(cf, ["Capital Expenditure"])
+            if not ocf_s.empty and not capex_s.empty:
+                common_y = ocf_s.index.intersection(capex_s.index)
+                fcf_s = ocf_s.loc[common_y] + capex_s.loc[common_y]
+
+        debt_s = get_statement_row(bs, ["Total Debt"])
+        cash_s = get_statement_row(bs, ["Cash And Cash Equivalents"])
+
+        st.subheader(f"Radiografia Bilanci Annuali — {ticker_input}")
+        if rev_s.empty and fcf_s.empty:
+            st.warning("Yahoo Finance non espone i prospetti storici completi per questo titolo.")
+        else:
+            f1, f2 = st.columns(2, gap="large")
+            with f1:
+                fig_rev = go.Figure()
+                if not rev_s.empty:
+                    fig_rev.add_trace(go.Bar(x=rev_s.index, y=rev_s.values / 1e9, name="Ricavi (Mld)", marker_color="#58A6FF"))
+                if not fcf_s.empty:
+                    fig_rev.add_trace(go.Bar(x=fcf_s.index, y=fcf_s.values / 1e9, name="Free Cash Flow (Mld)", marker_color="#2EA043"))
+                fig_rev.update_layout(
+                    title="Ricavi vs Free Cash Flow (Miliardi)",
+                    barmode="group",
+                    template="plotly_dark",
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="#0D1117",
+                    height=330
+                )
+                st.plotly_chart(fig_rev, use_container_width=True)
+
+            with f2:
+                fig_qual = go.Figure()
+                if not rev_s.empty and not opinc_s.empty:
+                    cy = rev_s.index.intersection(opinc_s.index)
+                    op_margin = (opinc_s.loc[cy] / rev_s.loc[cy]) * 100.0
+                    fig_qual.add_trace(go.Scatter(x=cy, y=op_margin, mode="lines+markers", name="Margine Operativo (%)", line=dict(color="#D29922", width=2.5)))
+                if not fcf_s.empty and not ni_s.empty:
+                    cy2 = fcf_s.index.intersection(ni_s.index)
+                    valid_ni = ni_s.loc[cy2].replace(0, np.nan)
+                    conv = (fcf_s.loc[cy2] / valid_ni) * 100.0
+                    fig_qual.add_trace(go.Scatter(x=cy2, y=conv, mode="lines+markers", name="Conversione Cassa FCF/Utile (%)", line=dict(color="#A371F7", width=2.5)))
+                fig_qual.update_layout(
+                    title="Marginalità & Qualità degli Utili (%)",
+                    template="plotly_dark",
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="#0D1117",
+                    height=330
+                )
+                st.plotly_chart(fig_qual, use_container_width=True)
+
+            # KPI di bilancio sintetici
+            k1, k2, k3 = st.columns(3)
+            with k1:
+                if len(rev_s) >= 2 and rev_s.iloc[0] > 0:
+                    rev_cagr = ((rev_s.iloc[-1] / rev_s.iloc[0]) ** (1.0 / (len(rev_s) - 1)) - 1.0) * 100.0
+                    st.metric(f"CAGR Ricavi ({len(rev_s)-1}Y)", f"{rev_cagr:+.1f}%")
+                else:
+                    st.metric("CAGR Ricavi", "N/D")
+            with k2:
+                if not fcf_s.empty and not ni_s.empty:
+                    cy = fcf_s.index.intersection(ni_s.index)
+                    if len(cy) > 0 and ni_s.loc[cy[-1]] > 0:
+                        ratio_cash = fcf_s.loc[cy[-1]] / ni_s.loc[cy[-1]]
+                        st.metric("FCF / Utile Netto (Ultimo Anno)", f"{ratio_cash:.2f}x", help="Valori stabilmente sotto 0.8x indicano utili contabili con poca cassa reale.")
+                    else:
+                        st.metric("FCF / Utile Netto", "N/D")
+                else:
+                    st.metric("FCF / Utile Netto", "N/D")
+            with k3:
+                if not debt_s.empty and not ebitda_s.empty and ebitda_s.iloc[-1] > 0:
+                    cash_last = float(cash_s.iloc[-1]) if not cash_s.empty else 0.0
+                    net_debt = float(debt_s.iloc[-1]) - cash_last
+                    nd_ebitda = net_debt / float(ebitda_s.iloc[-1])
+                    st.metric("Debito Netto / EBITDA", f"{nd_ebitda:.2f}x", help="Valori negativi indicano cassa netta superiore al debito.")
+                else:
+                    st.metric("Debito Netto / EBITDA", "N/D")
+
+        st.divider()
+        st.subheader("Reverse DCF: Quanta crescita è già scontata nel prezzo?")
+        st.caption("Calcola il tasso di crescita annuo del Free Cash Flow necessario nei prossimi 10 anni per giustificare la capitalizzazione di mercato attuale.")
+
+        r1, r2 = st.columns(2)
+        with r1:
+            wacc_in = st.slider("Rendimento richiesto / WACC (%)", 6.0, 15.0, 10.0, 0.5) / 100.0
+        with r2:
+            term_g_in = st.slider("Crescita terminale perpetua (%)", 1.0, 4.0, 2.5, 0.5) / 100.0
+
+        mcap = info.get("marketCap")
+        base_fcf = float(fcf_s.iloc[-1]) if not fcf_s.empty else info.get("freeCashflow")
+
+        if mcap is None or base_fcf is None or base_fcf <= 0:
+            st.warning("Reverse DCF non applicabile: Free Cash Flow nullo, negativo o Market Cap non disponibile.")
+        else:
+            implied_g = solve_implied_fcf_growth(mcap, base_fcf, wacc_in, term_g_in, years=10)
+            hist_fcf_cagr = None
+            if len(fcf_s) >= 2 and fcf_s.iloc[0] > 0 and fcf_s.iloc[-1] > 0:
+                hist_fcf_cagr = ((fcf_s.iloc[-1] / fcf_s.iloc[0]) ** (1.0 / (len(fcf_s) - 1)) - 1.0) * 100.0
+
+            m1, m2, m3 = st.columns(3)
+            with m1:
+                st.metric("Crescita FCF Implicita (10Y)", f"{implied_g*100:.1f}% / anno")
+            with m2:
+                st.metric("CAGR FCF Storico", f"{hist_fcf_cagr:.1f}% / anno" if hist_fcf_cagr is not None else "N/D")
+            with m3:
+                fcf_yield = (base_fcf / mcap) * 100.0
+                st.metric("FCF Yield Attuale", f"{fcf_yield:.2f}%")
+
+            # Tabella sensibilità WACC
+            sens_rows = []
+            for w_test in [0.08, 0.09, 0.10, 0.11, 0.12]:
+                g_req = solve_implied_fcf_growth(mcap, base_fcf, w_test, term_g_in, years=10)
+                sens_rows.append({
+                    "Rendimento Richiesto (WACC)": f"{w_test*100:.1f}%",
+                    "Crescita Terminale": f"{term_g_in*100:.1f}%",
+                    "CAGR FCF 10Y Richiesto": f"{g_req*100:.1f}%" if g_req is not None else "N/D"
+                })
+            st.dataframe(pd.DataFrame(sens_rows), hide_index=True, use_container_width=True)
+
+
+# ==========================================
+# TAB 3: SIMULATORE IMPATTO PORTAFOGLIO
+# ==========================================
+with tab_port:
+    st.subheader(f"Simulatore Prima / Dopo: Aggiungere {ticker_input} al Portafoglio")
+    valid_existing = [p for p in port_list if p in port_prices.columns and p != ticker_input]
+
+    if not valid_existing or ticker_input not in port_prices.columns:
+        st.info("Inserisci almeno un titolo valido (diverso dal candidato) nel campo **Il tuo portafoglio attuale** nella sidebar a sinistra.")
+    else:
+        new_weight_pct = st.slider(
+            f"Peso allocato al nuovo titolo ({ticker_input}) nel portafoglio (%)",
+            min_value=2, max_value=30, value=10, step=1
+        )
+        w_new = new_weight_pct / 100.0
+
+        rets_all = port_prices[valid_existing + [ticker_input]].pct_change().dropna()
+        if len(rets_all) < 60:
+            st.error("Storico comune insufficiente tra il candidato e i titoli del portafoglio.")
+        else:
+            # Portafoglio PRIMA (equal-weight sui titoli esistenti)
+            w_before = np.array([1.0 / len(valid_existing)] * len(valid_existing))
+            stats_before = portfolio_stats(rets_all[valid_existing], w_before, mar_input)
+
+            # Portafoglio DOPO (esistenti scalati a 1 - w_new + candidato a w_new)
+            w_after = np.array([(1.0 - w_new) / len(valid_existing)] * len(valid_existing) + [w_new])
+            stats_after = portfolio_stats(rets_all[valid_existing + [ticker_input]], w_after, mar_input)
+
+            # Metriche comparative
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(
+                "Volatilità Annua",
+                f"{stats_after['ann_vol']:.2f}%",
+                delta=f"{stats_after['ann_vol'] - stats_before['ann_vol']:+.2f}%",
+                delta_color="inverse"
+            )
+            k2.metric(
+                "Sortino Ratio",
+                f"{stats_after['sortino']:.2f}",
+                delta=f"{stats_after['sortino'] - stats_before['sortino']:+.2f}"
+            )
+            k3.metric(
+                "Max Drawdown (3Y)",
+                f"{stats_after['max_dd']:.1f}%",
+                delta=f"{stats_after['max_dd'] - stats_before['max_dd']:+.1f}%"
+            )
+            rc_cand = float(stats_after["rc_pct"][ticker_input])
+            k4.metric(
+                f"Rischio Assorbito da {ticker_input}",
+                f"{rc_cand:.1f}%",
+                delta=f"{rc_cand - new_weight_pct:+.1f}% vs peso capitale",
+                delta_color="inverse",
+                help="Se supera il peso in capitale, il titolo concentra il rischio del portafoglio; se è inferiore, diversifica."
+            )
+
+            p1, p2 = st.columns([1.4, 1], gap="large")
+            with p1:
+                fig_cmp = go.Figure()
+                fig_cmp.add_trace(go.Scatter(x=stats_before["equity"].index, y=stats_before["equity"].values, name="Portafoglio Attuale (Prima)", line=dict(color="#8B949E", dash="dash", width=2)))
+                fig_cmp.add_trace(go.Scatter(x=stats_after["equity"].index, y=stats_after["equity"].values, name=f"Con {ticker_input} al {new_weight_pct}% (Dopo)", line=dict(color="#2EA043", width=2.5)))
+                fig_cmp.update_layout(
+                    title="Crescita di 100$ — Prima vs Dopo (3 Anni)",
+                    template="plotly_dark",
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="#0D1117",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5),
+                    height=350
+                )
+                st.plotly_chart(fig_cmp, use_container_width=True)
+
+            with p2:
+                cap_weights = pd.Series(w_after * 100.0, index=valid_existing + [ticker_input])
+                rc_df = pd.DataFrame({
+                    "Titolo": cap_weights.index,
+                    "Peso Capitale (%)": cap_weights.values,
+                    "Contributo al Rischio (%)": stats_after["rc_pct"].values
+                })
+                fig_rc = go.Figure()
+                fig_rc.add_trace(go.Bar(x=rc_df["Titolo"], y=rc_df["Peso Capitale (%)"], name="Capitale (%)", marker_color="#58A6FF"))
+                fig_rc.add_trace(go.Bar(x=rc_df["Titolo"], y=rc_df["Contributo al Rischio (%)"], name="Rischio (%)", marker_color="#F85149"))
+                fig_rc.update_layout(
+                    title="Capitale vs Contributo al Rischio",
+                    barmode="group",
+                    template="plotly_dark",
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="#0D1117",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5),
+                    height=350
+                )
+                st.plotly_chart(fig_rc, use_container_width=True)
+
+
+# ==========================================
+# TAB 4: SCREENER PEER GROUP (PERCENTILI RELATIVI)
+# ==========================================
+with tab_peer:
+    st.subheader("Screener Multi-Titolo & Ranking Relativo")
+    st.caption("Confronta un gruppo di competitor trasformando i 5 pilastri aziendali in percentili relativi (0–100) all'interno del peer group.")
+
+    peer_str = st.text_input(
+        "Lista ticker da confrontare (separati da virgola)",
+        value="NVDA, MSFT, AAPL, GOOGL, META, AMZN, AVGO, ASML.AS, TSM, AMD"
+    )
+    run_peer = st.button("🔍 Calcola Ranking Relativo", type="primary")
+
+    if run_peer:
+        peer_list = list(dict.fromkeys([t.strip().upper() for t in peer_str.split(",") if t.strip()]))
+        if len(peer_list) < 3:
+            st.warning("Inserisci almeno 3 ticker per calcolare un ranking relativo sensato.")
+        else:
+            rows = []
+            prog = st.progress(0.0, text="Analisi dei titoli in corso...")
+            for i, tk in enumerate(peer_list):
+                d = fetch_single_ticker_data(tk)
+                if d is not None:
+                    sc = compute_scorecard(tk, [], d, pd.DataFrame(), mar_input)
+                    if sc is not None:
+                        rows.append({
+                            "Ticker": tk,
+                            "Nome": sc["name"],
+                            "Settore": sc["sector"],
+                            "P/E": sc["raw"]["pe"],
+                            "CROCI (%)": sc["raw"]["croci"],
+                            "Crescita Ricavi (%)": sc["raw"]["rev_growth"],
+                            "Sortino 3Y": sc["raw"]["sortino"],
+                            "Mom 12-1M (%)": sc["raw"]["mom_12_1"],
+                            "Max DD (%)": sc["raw"]["max_dd"],
+                        })
+                prog.progress((i + 1) / len(peer_list), text=f"Completato {tk} ({i+1}/{len(peer_list)})")
+            prog.empty()
+
+            if len(rows) < 2:
+                st.error("Impossibile scaricare dati sufficienti per i ticker inseriti.")
+            else:
+                df_peer = pd.DataFrame(rows)
+
+                # Calcolo percentili relativi cross-sectional (0 -> 100)
+                r_pe = df_peer["P/E"].rank(ascending=False, pct=True).fillna(0.25) * 100.0
+                r_croci = df_peer["CROCI (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
+                r_grow = df_peer["Crescita Ricavi (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
+                r_risk = df_peer["Sortino 3Y"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
+                r_mom = df_peer["Mom 12-1M (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
+
+                # Pesi standard rinormalizzati sui 5 pilastri aziendali (somma = 0.85)
+                w5 = {k: STANDARD_WEIGHTS[k] / 0.85 for k in ["Valutazione", "Qualità Cassa", "Crescita & Stime", "Rischio (Sortino)", "Trend (Momentum)"]}
+                df_peer["Score Relativo"] = (
+                    w5["Valutazione"] * r_pe +
+                    w5["Qualità Cassa"] * r_croci +
+                    w5["Crescita & Stime"] * r_grow +
+                    w5["Rischio (Sortino)"] * r_risk +
+                    w5["Trend (Momentum)"] * r_mom
+                ).round(1)
+
+                df_peer["Verdetto"] = np.where(
+                    df_peer["Score Relativo"] >= 68, "🟢 Top Peer",
+                    np.where(df_peer["Score Relativo"] >= 45, "🟡 Neutro", "🔴 Debole")
+                )
+                df_peer = df_peer.sort_values("Score Relativo", ascending=False).reset_index(drop=True)
+                st.session_state["peer_df"] = df_peer
+
+    if "peer_df" in st.session_state:
+        df_show = st.session_state["peer_df"]
+        st.dataframe(
+            df_show[["Ticker", "Nome", "Score Relativo", "Verdetto", "P/E", "CROCI (%)", "Crescita Ricavi (%)", "Sortino 3Y", "Mom 12-1M (%)", "Max DD (%)"]],
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "Score Relativo": st.column_config.ProgressColumn("Score Relativo", min_value=0, max_value=100, format="%.1f"),
+                "P/E": st.column_config.NumberColumn(format="%.1fx"),
+                "CROCI (%)": st.column_config.NumberColumn(format="%.1f%%"),
+                "Crescita Ricavi (%)": st.column_config.NumberColumn(format="%+.1f%%"),
+                "Sortino 3Y": st.column_config.NumberColumn(format="%.2f"),
+                "Mom 12-1M (%)": st.column_config.NumberColumn(format="%+.1f%%"),
+                "Max DD (%)": st.column_config.NumberColumn(format="%.1f%%"),
+            }
+        )
+
+        st.subheader("Mappa Comparativa")
+        axis_opts = ["P/E", "CROCI (%)", "Crescita Ricavi (%)", "Sortino 3Y", "Mom 12-1M (%)", "Max DD (%)", "Score Relativo"]
+        s1, s2 = st.columns(2)
+        with s1:
+            x_col = st.selectbox("Asse X", axis_opts, index=0)
+        with s2:
+            y_col = st.selectbox("Asse Y", axis_opts, index=1)
+
+        plot_df = df_show.dropna(subset=[x_col, y_col])
+        if not plot_df.empty:
+            fig_sc = px.scatter(
+                plot_df,
+                x=x_col,
+                y=y_col,
+                color="Score Relativo",
+                text="Ticker",
+                color_continuous_scale="RdYlGn",
+                range_color=[20, 85],
+                hover_data=["Nome", "Score Relativo", "Verdetto"]
+            )
+            fig_sc.update_traces(textposition="top center", marker=dict(size=14, line=dict(width=1, color="#0D1117")))
+            fig_sc.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="#0D1117",
+                height=420
+            )
+            st.plotly_chart(fig_sc, use_container_width=True)
