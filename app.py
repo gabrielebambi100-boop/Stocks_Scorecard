@@ -24,6 +24,21 @@ STANDARD_WEIGHTS = {
     "Portfolio Fit": 0.15,
 }
 
+# --- 11 SETTORI GICS (NOMI ESATTI YAHOO FINANCE) CON 10 PEER CIASCUNO ---
+SECTOR_PEERS = {
+    "Technology": ["AAPL", "MSFT", "NVDA", "AVGO", "ORCL", "CRM", "AMD", "ADBE", "CSCO", "QCOM"],
+    "Healthcare": ["LLY", "UNH", "JNJ", "ABBV", "MRK", "TMO", "ABT", "DHR", "PFE", "ISRG"],
+    "Financial Services": ["JPM", "V", "MA", "BAC", "WFC", "GS", "MS", "BLK", "SPGI", "AXP"],
+    "Communication Services": ["GOOGL", "META", "NFLX", "DIS", "TMUS", "VZ", "T", "CMCSA", "EA", "TTWO"],
+    "Consumer Cyclical": ["AMZN", "TSLA", "HD", "MCD", "NKE", "LOW", "BKNG", "SBUX", "TJX", "MAR"],
+    "Consumer Defensive": ["WMT", "PG", "COST", "KO", "PEP", "PM", "MDLZ", "CL", "TGT", "KR"],
+    "Industrials": ["GE", "CAT", "RTX", "UNP", "HON", "ETN", "LMT", "DE", "UPS", "BA"],
+    "Energy": ["XOM", "CVX", "COP", "EOG", "SLB", "MPC", "PSX", "VLO", "OXY", "WMB"],
+    "Utilities": ["NEE", "SO", "DUK", "CEG", "SRE", "AEP", "D", "EXC", "XEL", "PEG"],
+    "Real Estate": ["PLD", "AMT", "EQIX", "WELL", "SPG", "DLR", "O", "PSA", "CCI", "VICI"],
+    "Basic Materials": ["LIN", "SHW", "FCX", "ECL", "APD", "NEM", "DOW", "NUE", "DD", "PPG"],
+}
+
 # --- CSS PERSONALIZZATO ---
 st.markdown("""
 <style>
@@ -72,7 +87,6 @@ def linear_score(value, low, high, invert=False):
 
 
 def normalize_tz_index(df):
-    """Rimuove il fuso orario dall'indice per evitare conflitti tra history() e download()."""
     if df is not None and not df.empty and isinstance(df.index, pd.DatetimeIndex):
         if df.index.tz is not None:
             df = df.copy()
@@ -96,7 +110,6 @@ def extract_close_prices(raw_df, tickers):
 
 
 def get_statement_row(df, candidates):
-    """Estrae una riga da un prospetto di bilancio ordinata dal più vecchio al più recente."""
     if df is None or df.empty:
         return pd.Series(dtype=float)
     for name in candidates:
@@ -111,16 +124,13 @@ def get_statement_row(df, candidates):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _fetch_single_cached(ticker_symbol):
-    """Scarica prezzi, fondamentali e bilanci. Lancia eccezione se fallisce (non salva None in cache)."""
     t = yf.Ticker(ticker_symbol)
 
-    # 1. Prezzi storici tramite history() (molto più stabile di t.info su IP condivisi)
     hist = t.history(period="3y", auto_adjust=True)
     if hist is None or hist.empty or "Close" not in hist.columns:
         raise ValueError(f"Nessuna serie storica trovata per {ticker_symbol}")
     prices = normalize_tz_index(hist[["Close"]].rename(columns={"Close": ticker_symbol}).dropna())
 
-    # 2. Info fondamentali con fallback su fast_info in caso di rate-limit Yahoo
     info = {}
     info_limited = False
     try:
@@ -176,7 +186,6 @@ def _fetch_single_cached(ticker_symbol):
 
 
 def fetch_single_ticker_data(ticker_symbol):
-    """Wrapper sicuro: intercetta gli errori senza contaminare la cache."""
     try:
         return _fetch_single_cached(ticker_symbol)
     except Exception:
@@ -242,7 +251,6 @@ def compute_croci(info, cf, bs):
 
 
 def get_clean_pe(info, info_limited=False):
-    """Restituisce (pe_usato, stringa_dettaglio, flag_anomalia)."""
     if info_limited:
         return None, "N/D (Rate-limit Yahoo)", None
 
@@ -397,7 +405,6 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, mar_a
 # FUNZIONI REVERSE DCF & PORTAFOGLIO
 # ==========================================
 def solve_implied_fcf_growth(market_cap, base_fcf, wacc, term_g, years=10):
-    """Trova tramite bisezione il CAGR del FCF implicito nel Market Cap attuale."""
     if market_cap is None or base_fcf is None or market_cap <= 0 or base_fcf <= 0 or wacc <= term_g:
         return None
 
@@ -497,7 +504,7 @@ tab_score, tab_fin, tab_port, tab_peer = st.tabs([
     "📊 Scorecard Titolo",
     "📑 Bilanci & Reverse DCF",
     "⚖️ Impatto Portafoglio",
-    "🔍 Screener Peer Group"
+    "🔍 Screener Settoriale"
 ])
 
 res = compute_scorecard(ticker_input, port_list, single_data, port_prices, mar_input) if single_data else None
@@ -510,7 +517,7 @@ with tab_score:
     if single_data is None:
         st.error(
             f"Impossibile scaricare i dati per **{ticker_input}**. "
-            "Verifica il suffisso di borsa (es. `.MI`, `.AS`) oppure premi **Svuota Cache & Riprova** nella sidebar se Yahoo Finance è temporaneamente congestionato."
+            "Verifica il suffisso di borsa (es. `.MI`, `.AS`) oppure premi **Svuota Cache & Riprova** nella sidebar."
         )
     elif res is None:
         st.error("Serie storica insufficiente (servono almeno 60 sedute di borsa).")
@@ -886,35 +893,64 @@ with tab_port:
 
 
 # ==========================================
-# TAB 4: SCREENER PEER GROUP (PERCENTILI RELATIVI)
+# TAB 4: SCREENER SETTORIALE (11 SETTORI GICS)
 # ==========================================
 with tab_peer:
-    st.subheader("Screener Multi-Titolo & Ranking Relativo")
-    st.caption("Confronta un gruppo di competitor trasformando i 5 pilastri aziendali in percentili relativi (0–100) all'interno del peer group.")
+    st.subheader("Screener Settoriale & Confronto vs Mediana di Settore")
+    st.caption("Seleziona uno degli 11 settori GICS per confrontare il tuo titolo con i 10 leader del settore su scala percentile relativa (0–100).")
+
+    sector_options = list(SECTOR_PEERS.keys()) + ["Personalizzato"]
+    detected_sector = res["sector"] if (res is not None and res["sector"] in SECTOR_PEERS) else "Technology"
+    default_idx = sector_options.index(detected_sector)
+
+    sel_c1, sel_c2 = st.columns([1.6, 1.4])
+    with sel_c1:
+        selected_sector = st.selectbox(
+            "Settore di riferimento (auto-rilevato dal titolo)",
+            options=sector_options,
+            index=default_idx
+        )
+    with sel_c2:
+        st.write("")
+        st.write("")
+        include_target = st.checkbox(
+            f"Includi automaticamente {ticker_input} nel confronto",
+            value=True
+        )
+
+    if selected_sector == "Personalizzato":
+        default_peers_str = "NVDA, MSFT, AAPL, GOOGL, META, AMZN, AVGO, ASML.AS, TSM, AMD"
+    else:
+        default_peers_str = ", ".join(SECTOR_PEERS[selected_sector])
 
     peer_str = st.text_input(
-        "Lista ticker da confrontare (separati da virgola)",
-        value="NVDA, MSFT, AAPL, GOOGL, META, AMZN, AVGO, ASML.AS, TSM, AMD"
+        f"10 Peer del settore {selected_sector} (modificabili)",
+        value=default_peers_str,
+        key=f"peer_input_{selected_sector}"
     )
-    run_peer = st.button("🔍 Calcola Ranking Relativo", type="primary")
+
+    run_peer = st.button(f"🔍 Confronta {ticker_input} vs {selected_sector}", type="primary")
 
     if run_peer:
-        peer_list = list(dict.fromkeys([t.strip().upper() for t in peer_str.split(",") if t.strip()]))
+        peer_list = [t.strip().upper() for t in peer_str.split(",") if t.strip()]
+        if include_target and ticker_input and ticker_input not in peer_list:
+            peer_list = [ticker_input] + peer_list
+        peer_list = list(dict.fromkeys(peer_list))
+
         if len(peer_list) < 3:
-            st.warning("Inserisci almeno 3 ticker per calcolare un ranking relativo sensato.")
+            st.warning("Servono almeno 3 ticker per calcolare un ranking relativo sensato.")
         else:
             rows = []
-            prog = st.progress(0.0, text="Analisi dei titoli in corso...")
+            prog = st.progress(0.0, text=f"Analisi settore {selected_sector} in corso...")
             for i, tk in enumerate(peer_list):
                 d = fetch_single_ticker_data(tk)
-                time.sleep(0.4)  # Pausa anti rate-limit Yahoo Finance
+                time.sleep(0.35)
                 if d is not None:
                     sc = compute_scorecard(tk, [], d, pd.DataFrame(), mar_input)
                     if sc is not None:
                         rows.append({
                             "Ticker": tk,
                             "Nome": sc["name"],
-                            "Settore": sc["sector"],
                             "P/E": sc["raw"]["pe"],
                             "CROCI (%)": sc["raw"]["croci"],
                             "Crescita Ricavi (%)": sc["raw"]["rev_growth"],
@@ -930,6 +966,7 @@ with tab_peer:
             else:
                 df_peer = pd.DataFrame(rows)
 
+                # Percentili cross-sectional nel settore (0 -> 100)
                 r_pe = df_peer["P/E"].rank(ascending=False, pct=True).fillna(0.25) * 100.0
                 r_croci = df_peer["CROCI (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
                 r_grow = df_peer["Crescita Ricavi (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
@@ -937,7 +974,7 @@ with tab_peer:
                 r_mom = df_peer["Mom 12-1M (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
 
                 w5 = {k: STANDARD_WEIGHTS[k] / 0.85 for k in ["Valutazione", "Qualità Cassa", "Crescita & Stime", "Rischio (Sortino)", "Trend (Momentum)"]}
-                df_peer["Score Relativo"] = (
+                df_peer["Score Settoriale"] = (
                     w5["Valutazione"] * r_pe +
                     w5["Qualità Cassa"] * r_croci +
                     w5["Crescita & Stime"] * r_grow +
@@ -946,20 +983,67 @@ with tab_peer:
                 ).round(1)
 
                 df_peer["Verdetto"] = np.where(
-                    df_peer["Score Relativo"] >= 68, "🟢 Top Peer",
-                    np.where(df_peer["Score Relativo"] >= 45, "🟡 Neutro", "🔴 Debole")
+                    df_peer["Score Settoriale"] >= 68, "🟢 Top Settore",
+                    np.where(df_peer["Score Settoriale"] >= 45, "🟡 In Media", "🔴 Sotto Media")
                 )
-                df_peer = df_peer.sort_values("Score Relativo", ascending=False).reset_index(drop=True)
-                st.session_state["peer_df"] = df_peer
+                df_peer = df_peer.sort_values("Score Settoriale", ascending=False).reset_index(drop=True)
+                df_peer.insert(0, "Rank", range(1, len(df_peer) + 1))
 
-    if "peer_df" in st.session_state:
-        df_show = st.session_state["peer_df"]
+                st.session_state["peer_result"] = {
+                    "df": df_peer,
+                    "sector": selected_sector,
+                    "target": ticker_input
+                }
+
+    if "peer_result" in st.session_state:
+        pr = st.session_state["peer_result"]
+        df_show = pr["df"]
+        sec_name = pr["sector"]
+        tgt = pr["target"]
+
+        # Banner confronto diretto Titolo vs Mediana di Settore
+        if tgt in df_show["Ticker"].values:
+            tgt_row = df_show[df_show["Ticker"] == tgt].iloc[0]
+            peers_only = df_show[df_show["Ticker"] != tgt]
+            med = peers_only.median(numeric_only=True) if not peers_only.empty else df_show.median(numeric_only=True)
+
+            st.markdown(f"### {tgt} vs Mediana {sec_name} (Rank #{int(tgt_row['Rank'])} su {len(df_show)})")
+            m1, m2, m3, m4, m5 = st.columns(5)
+
+            if pd.notna(tgt_row["P/E"]) and pd.notna(med["P/E"]):
+                m1.metric("P/E vs Mediana", f"{tgt_row['P/E']:.1f}x", delta=f"{tgt_row['P/E'] - med['P/E']:+.1f}x vs {med['P/E']:.1f}x", delta_color="inverse")
+            else:
+                m1.metric("P/E vs Mediana", "N/D")
+
+            if pd.notna(tgt_row["CROCI (%)"]) and pd.notna(med["CROCI (%)"]):
+                m2.metric("CROCI vs Mediana", f"{tgt_row['CROCI (%)']:.1f}%", delta=f"{tgt_row['CROCI (%)'] - med['CROCI (%)']:+.1f}% vs {med['CROCI (%)']:.1f}%")
+            else:
+                m2.metric("CROCI vs Mediana", "N/D")
+
+            if pd.notna(tgt_row["Crescita Ricavi (%)"]) and pd.notna(med["Crescita Ricavi (%)"]):
+                m3.metric("Ricavi vs Mediana", f"{tgt_row['Crescita Ricavi (%)']:+.1f}%", delta=f"{tgt_row['Crescita Ricavi (%)'] - med['Crescita Ricavi (%)']:+.1f}%")
+            else:
+                m3.metric("Ricavi vs Mediana", "N/D")
+
+            if pd.notna(tgt_row["Sortino 3Y"]) and pd.notna(med["Sortino 3Y"]):
+                m4.metric("Sortino vs Mediana", f"{tgt_row['Sortino 3Y']:.2f}", delta=f"{tgt_row['Sortino 3Y'] - med['Sortino 3Y']:+.2f}")
+            else:
+                m4.metric("Sortino vs Mediana", "N/D")
+
+            if pd.notna(tgt_row["Mom 12-1M (%)"]) and pd.notna(med["Mom 12-1M (%)"]):
+                m5.metric("Mom 12-1M vs Mediana", f"{tgt_row['Mom 12-1M (%)']:+.1f}%", delta=f"{tgt_row['Mom 12-1M (%)'] - med['Mom 12-1M (%)']:+.1f}%")
+            else:
+                m5.metric("Mom 12-1M vs Mediana", "N/D")
+
+            st.write("")
+
         st.dataframe(
-            df_show[["Ticker", "Nome", "Score Relativo", "Verdetto", "P/E", "CROCI (%)", "Crescita Ricavi (%)", "Sortino 3Y", "Mom 12-1M (%)", "Max DD (%)"]],
+            df_show[["Rank", "Ticker", "Nome", "Score Settoriale", "Verdetto", "P/E", "CROCI (%)", "Crescita Ricavi (%)", "Sortino 3Y", "Mom 12-1M (%)", "Max DD (%)"]],
             hide_index=True,
             use_container_width=True,
             column_config={
-                "Score Relativo": st.column_config.ProgressColumn("Score Relativo", min_value=0, max_value=100, format="%.1f"),
+                "Rank": st.column_config.NumberColumn("#", format="%d"),
+                "Score Settoriale": st.column_config.ProgressColumn("Score Settoriale", min_value=0, max_value=100, format="%.1f"),
                 "P/E": st.column_config.NumberColumn(format="%.1fx"),
                 "CROCI (%)": st.column_config.NumberColumn(format="%.1f%%"),
                 "Crescita Ricavi (%)": st.column_config.NumberColumn(format="%+.1f%%"),
@@ -969,8 +1053,8 @@ with tab_peer:
             }
         )
 
-        st.subheader("Mappa Comparativa")
-        axis_opts = ["P/E", "CROCI (%)", "Crescita Ricavi (%)", "Sortino 3Y", "Mom 12-1M (%)", "Max DD (%)", "Score Relativo"]
+        st.subheader(f"Mappa Comparativa — {sec_name}")
+        axis_opts = ["P/E", "CROCI (%)", "Crescita Ricavi (%)", "Sortino 3Y", "Mom 12-1M (%)", "Max DD (%)", "Score Settoriale"]
         s1, s2 = st.columns(2)
         with s1:
             x_col = st.selectbox("Asse X", axis_opts, index=0)
@@ -983,17 +1067,30 @@ with tab_peer:
                 plot_df,
                 x=x_col,
                 y=y_col,
-                color="Score Relativo",
+                color="Score Settoriale",
                 text="Ticker",
                 color_continuous_scale="RdYlGn",
                 range_color=[20, 85],
-                hover_data=["Nome", "Score Relativo", "Verdetto"]
+                hover_data=["Nome", "Score Settoriale", "Verdetto"]
             )
-            fig_sc.update_traces(textposition="top center", marker=dict(size=14, line=dict(width=1, color="#0D1117")))
+            fig_sc.update_traces(textposition="top center", marker=dict(size=13, line=dict(width=1, color="#0D1117")))
+
+            # Evidenzia con una stella il titolo target
+            tgt_plot = plot_df[plot_df["Ticker"] == tgt]
+            if not tgt_plot.empty:
+                fig_sc.add_trace(go.Scatter(
+                    x=tgt_plot[x_col],
+                    y=tgt_plot[y_col],
+                    mode="markers",
+                    name=f"Target ({tgt})",
+                    marker=dict(size=20, symbol="star", color="#FFFFFF", line=dict(width=2, color="#2EA043")),
+                    hoverinfo="skip"
+                ))
+
             fig_sc.update_layout(
                 template="plotly_dark",
                 paper_bgcolor="rgba(0,0,0,0)",
                 plot_bgcolor="#0D1117",
-                height=420
+                height=430
             )
             st.plotly_chart(fig_sc, use_container_width=True)
