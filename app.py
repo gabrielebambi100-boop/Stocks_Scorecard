@@ -1,3 +1,4 @@
+import time
 import streamlit as st
 import yfinance as yf
 import pandas as pd
@@ -61,13 +62,22 @@ st.markdown("""
 
 
 # ==========================================
-# UTILITY DI ESTRAZIONE DATI
+# UTILITY DI ESTRAZIONE DATI (ANTI RATE-LIMIT)
 # ==========================================
 def linear_score(value, low, high, invert=False):
     if value is None or pd.isna(value) or np.isinf(value):
         return 50.0
     score = 100.0 * ((high - value) / (high - low) if invert else (value - low) / (high - low))
     return float(np.clip(score, 0.0, 100.0))
+
+
+def normalize_tz_index(df):
+    """Rimuove il fuso orario dall'indice per evitare conflitti tra history() e download()."""
+    if df is not None and not df.empty and isinstance(df.index, pd.DatetimeIndex):
+        if df.index.tz is not None:
+            df = df.copy()
+            df.index = df.index.tz_localize(None)
+    return df
 
 
 def extract_close_prices(raw_df, tickers):
@@ -82,11 +92,11 @@ def extract_close_prices(raw_df, tickers):
         close = raw_df[["Close"]].rename(columns={"Close": tickers[0]}) if "Close" in raw_df.columns else raw_df
     if isinstance(close, pd.Series):
         close = close.to_frame(name=tickers[0])
-    return close.dropna(how="all")
+    return normalize_tz_index(close.dropna(how="all"))
 
 
 def get_statement_row(df, candidates):
-    """Estrae una riga da un prospetto di bilancio ordinata cronologicamente (dal più vecchio al più recente)."""
+    """Estrae una riga da un prospetto di bilancio ordinata dal più vecchio al più recente."""
     if df is None or df.empty:
         return pd.Series(dtype=float)
     for name in candidates:
@@ -100,18 +110,42 @@ def get_statement_row(df, candidates):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_single_ticker_data(ticker_symbol):
-    """Scarica info, bilanci annuali, sorprese utili e serie prezzi 3Y per un singolo ticker."""
+def _fetch_single_cached(ticker_symbol):
+    """Scarica prezzi, fondamentali e bilanci. Lancia eccezione se fallisce (non salva None in cache)."""
     t = yf.Ticker(ticker_symbol)
+
+    # 1. Prezzi storici tramite history() (molto più stabile di t.info su IP condivisi)
+    hist = t.history(period="3y", auto_adjust=True)
+    if hist is None or hist.empty or "Close" not in hist.columns:
+        raise ValueError(f"Nessuna serie storica trovata per {ticker_symbol}")
+    prices = normalize_tz_index(hist[["Close"]].rename(columns={"Close": ticker_symbol}).dropna())
+
+    # 2. Info fondamentali con fallback su fast_info in caso di rate-limit Yahoo
+    info = {}
+    info_limited = False
     try:
         info = t.info or {}
     except Exception:
         info = {}
-    if not info or ("regularMarketPrice" not in info and "currentPrice" not in info and "previousClose" not in info):
-        return None
 
-    raw_p = yf.download(ticker_symbol, period="3y", auto_adjust=True, progress=False)
-    prices = extract_close_prices(raw_p, [ticker_symbol])
+    if not info or ("regularMarketPrice" not in info and "currentPrice" not in info and "previousClose" not in info):
+        info_limited = True
+        try:
+            fi = t.fast_info
+            info = {
+                "shortName": ticker_symbol,
+                "currentPrice": float(fi.get("lastPrice") or prices[ticker_symbol].iloc[-1]),
+                "marketCap": fi.get("marketCap"),
+                "currency": fi.get("currency", ""),
+                "sector": "N/D (Rate-limit Yahoo)"
+            }
+        except Exception:
+            info = {
+                "shortName": ticker_symbol,
+                "currentPrice": float(prices[ticker_symbol].iloc[-1]),
+                "currency": "",
+                "sector": "N/D (Rate-limit Yahoo)"
+            }
 
     try:
         inc = t.financials
@@ -132,6 +166,7 @@ def fetch_single_ticker_data(ticker_symbol):
 
     return {
         "info": info,
+        "info_limited": info_limited,
         "prices": prices,
         "financials": inc,
         "cashflow": cf,
@@ -140,13 +175,31 @@ def fetch_single_ticker_data(ticker_symbol):
     }
 
 
+def fetch_single_ticker_data(ticker_symbol):
+    """Wrapper sicuro: intercetta gli errori senza contaminare la cache."""
+    try:
+        return _fetch_single_cached(ticker_symbol)
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_portfolio_prices(tickers_tuple):
+def _fetch_portfolio_prices_cached(tickers_tuple):
     tickers = list(tickers_tuple)
-    if not tickers:
-        return pd.DataFrame()
     raw = yf.download(tickers, period="3y", auto_adjust=True, progress=False)
-    return extract_close_prices(raw, tickers)
+    df = extract_close_prices(raw, tickers)
+    if df.empty:
+        raise ValueError("Download portafoglio vuoto")
+    return df
+
+
+def fetch_portfolio_prices(tickers_tuple):
+    if not tickers_tuple:
+        return pd.DataFrame()
+    try:
+        return _fetch_portfolio_prices_cached(tickers_tuple)
+    except Exception:
+        return pd.DataFrame()
 
 
 # ==========================================
@@ -188,8 +241,11 @@ def compute_croci(info, cf, bs):
     return (roe * 100.0 if roe is not None else None), "ROE (Fallback)"
 
 
-def get_clean_pe(info):
+def get_clean_pe(info, info_limited=False):
     """Restituisce (pe_usato, stringa_dettaglio, flag_anomalia)."""
+    if info_limited:
+        return None, "N/D (Rate-limit Yahoo)", None
+
     f_pe = info.get("forwardPE")
     t_pe = info.get("trailingPE")
     if f_pe is not None and f_pe > 0 and t_pe is not None and t_pe > 0:
@@ -207,23 +263,30 @@ def get_clean_pe(info):
 
 def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, mar_annual):
     info = single_data["info"]
+    info_limited = single_data.get("info_limited", False)
     cf = single_data["cashflow"]
     bs = single_data["balance_sheet"]
     ed = single_data["earnings_dates"]
 
     flags = []
+    if info_limited:
+        flags.append("Yahoo Finance ha limitato temporaneamente l'endpoint dei fondamentali (t.info). Premi 'Svuota Cache & Riprova' tra qualche secondo.")
 
     # 1. Valutazione
-    pe_used, val_display, pe_flag = get_clean_pe(info)
+    pe_used, val_display, pe_flag = get_clean_pe(info, info_limited)
     if pe_flag:
         flags.append(pe_flag)
-    val_score = 15.0 if pe_used is None else linear_score(pe_used, low=10.0, high=45.0, invert=True)
+    if info_limited:
+        val_score = 50.0
+    else:
+        val_score = 15.0 if pe_used is None else linear_score(pe_used, low=10.0, high=45.0, invert=True)
 
     # 2. Qualità Cassa
     croci_val, croci_label = compute_croci(info, cf, bs)
     if croci_val is None:
         cash_score, cash_display = 50.0, "N/A"
-        flags.append("Dati di cassa incompleti: assegnato punteggio neutro (50).")
+        if not info_limited:
+            flags.append("Dati di cassa incompleti: assegnato punteggio neutro (50).")
     else:
         cash_score = linear_score(croci_val, low=0.0, high=25.0, invert=False)
         cash_display = f"{croci_val:.1f}% ({croci_label})"
@@ -372,7 +435,6 @@ def portfolio_stats(rets_df, weights_arr, mar_annual):
     dd = (eq / eq.cummax() - 1.0) * 100.0
     max_dd = float(dd.min())
 
-    # Contributo percentuale al rischio di ciascun asset
     cov_ann = rets_df.cov().values * 252.0
     port_var = float(weights_arr.T @ cov_ann @ weights_arr)
     port_sigma = np.sqrt(port_var) if port_var > 0 else 1e-9
@@ -395,7 +457,7 @@ def portfolio_stats(rets_df, weights_arr, mar_annual):
 # ==========================================
 with st.sidebar:
     st.title("⚙️ Parametri Modello")
-    ticker_input = st.text_input("Ticker da analizzare", value="NVDA", help="Es. NVDA, MSFT, ASML.AS, RACE.MI").strip().upper()
+    ticker_input = st.text_input("Ticker da analizzare", value="NVDA", help="Es. NVDA, GOOGL, MSFT, ASML.AS, RACE.MI").strip().upper()
     portfolio_input = st.text_input(
         "Il tuo portafoglio attuale (separati da virgola)",
         value="MSFT, JPM, XOM, LLY",
@@ -405,6 +467,9 @@ with st.sidebar:
     mar_input = st.slider("Tasso soglia Sortino (MAR %)", 0.0, 6.0, 2.0, 0.5) / 100.0
 
     st.button("Analizza Titolo", type="primary", use_container_width=True)
+    if st.button("🔄 Svuota Cache & Riprova", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
 
     st.divider()
     st.subheader("Pesi Standard (Bloccati)")
@@ -443,7 +508,10 @@ res = compute_scorecard(ticker_input, port_list, single_data, port_prices, mar_i
 # ==========================================
 with tab_score:
     if single_data is None:
-        st.error(f"Impossibile trovare dati validi per **{ticker_input}**. Verifica il suffisso di borsa (es. `.MI`, `.AS`).")
+        st.error(
+            f"Impossibile scaricare i dati per **{ticker_input}**. "
+            "Verifica il suffisso di borsa (es. `.MI`, `.AS`) oppure premi **Svuota Cache & Riprova** nella sidebar se Yahoo Finance è temporaneamente congestionato."
+        )
     elif res is None:
         st.error("Serie storica insufficiente (servono almeno 60 sedute di borsa).")
     else:
@@ -661,7 +729,6 @@ with tab_fin:
                 )
                 st.plotly_chart(fig_qual, use_container_width=True)
 
-            # KPI di bilancio sintetici
             k1, k2, k3 = st.columns(3)
             with k1:
                 if len(rev_s) >= 2 and rev_s.iloc[0] > 0:
@@ -718,7 +785,6 @@ with tab_fin:
                 fcf_yield = (base_fcf / mcap) * 100.0
                 st.metric("FCF Yield Attuale", f"{fcf_yield:.2f}%")
 
-            # Tabella sensibilità WACC
             sens_rows = []
             for w_test in [0.08, 0.09, 0.10, 0.11, 0.12]:
                 g_req = solve_implied_fcf_growth(mcap, base_fcf, w_test, term_g_in, years=10)
@@ -750,15 +816,12 @@ with tab_port:
         if len(rets_all) < 60:
             st.error("Storico comune insufficiente tra il candidato e i titoli del portafoglio.")
         else:
-            # Portafoglio PRIMA (equal-weight sui titoli esistenti)
             w_before = np.array([1.0 / len(valid_existing)] * len(valid_existing))
             stats_before = portfolio_stats(rets_all[valid_existing], w_before, mar_input)
 
-            # Portafoglio DOPO (esistenti scalati a 1 - w_new + candidato a w_new)
             w_after = np.array([(1.0 - w_new) / len(valid_existing)] * len(valid_existing) + [w_new])
             stats_after = portfolio_stats(rets_all[valid_existing + [ticker_input]], w_after, mar_input)
 
-            # Metriche comparative
             k1, k2, k3, k4 = st.columns(4)
             k1.metric(
                 "Volatilità Annua",
@@ -844,6 +907,7 @@ with tab_peer:
             prog = st.progress(0.0, text="Analisi dei titoli in corso...")
             for i, tk in enumerate(peer_list):
                 d = fetch_single_ticker_data(tk)
+                time.sleep(0.4)  # Pausa anti rate-limit Yahoo Finance
                 if d is not None:
                     sc = compute_scorecard(tk, [], d, pd.DataFrame(), mar_input)
                     if sc is not None:
@@ -862,18 +926,16 @@ with tab_peer:
             prog.empty()
 
             if len(rows) < 2:
-                st.error("Impossibile scaricare dati sufficienti per i ticker inseriti.")
+                st.error("Impossibile scaricare dati sufficienti. Premi 'Svuota Cache & Riprova' tra qualche secondo.")
             else:
                 df_peer = pd.DataFrame(rows)
 
-                # Calcolo percentili relativi cross-sectional (0 -> 100)
                 r_pe = df_peer["P/E"].rank(ascending=False, pct=True).fillna(0.25) * 100.0
                 r_croci = df_peer["CROCI (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
                 r_grow = df_peer["Crescita Ricavi (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
                 r_risk = df_peer["Sortino 3Y"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
                 r_mom = df_peer["Mom 12-1M (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
 
-                # Pesi standard rinormalizzati sui 5 pilastri aziendali (somma = 0.85)
                 w5 = {k: STANDARD_WEIGHTS[k] / 0.85 for k in ["Valutazione", "Qualità Cassa", "Crescita & Stime", "Rischio (Sortino)", "Trend (Momentum)"]}
                 df_peer["Score Relativo"] = (
                     w5["Valutazione"] * r_pe +
