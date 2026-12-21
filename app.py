@@ -122,6 +122,17 @@ def get_statement_row(df, candidates):
     return pd.Series(dtype=float)
 
 
+def safe_fast_info_get(fi, key_camel, key_snake, default=None):
+    try:
+        if hasattr(fi, "get"):
+            val = fi.get(key_camel)
+            if val is not None:
+                return val
+        return getattr(fi, key_snake, default)
+    except Exception:
+        return default
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def _fetch_single_cached(ticker_symbol):
     t = yf.Ticker(ticker_symbol)
@@ -130,6 +141,7 @@ def _fetch_single_cached(ticker_symbol):
     if hist is None or hist.empty or "Close" not in hist.columns:
         raise ValueError(f"Nessuna serie storica trovata per {ticker_symbol}")
     prices = normalize_tz_index(hist[["Close"]].rename(columns={"Close": ticker_symbol}).dropna())
+    last_close = float(prices[ticker_symbol].iloc[-1])
 
     info = {}
     info_limited = False
@@ -144,17 +156,18 @@ def _fetch_single_cached(ticker_symbol):
             fi = t.fast_info
             info = {
                 "shortName": ticker_symbol,
-                "currentPrice": float(fi.get("lastPrice") or prices[ticker_symbol].iloc[-1]),
-                "marketCap": fi.get("marketCap"),
-                "currency": fi.get("currency", ""),
-                "sector": "N/D (Rate-limit Yahoo)"
+                "currentPrice": float(safe_fast_info_get(fi, "lastPrice", "last_price", last_close) or last_close),
+                "marketCap": safe_fast_info_get(fi, "marketCap", "market_cap", None),
+                "currency": safe_fast_info_get(fi, "currency", "currency", "") or "",
+                "sector": "N/D"
             }
         except Exception:
             info = {
                 "shortName": ticker_symbol,
-                "currentPrice": float(prices[ticker_symbol].iloc[-1]),
+                "currentPrice": last_close,
+                "marketCap": None,
                 "currency": "",
-                "sector": "N/D (Rate-limit Yahoo)"
+                "sector": "N/D"
             }
 
     try:
@@ -218,7 +231,8 @@ def compute_croci(info, cf, bs):
     sector = info.get("sector", "")
     if sector == "Financial Services":
         roe = info.get("returnOnEquity")
-        return (roe * 100.0 if roe is not None else None), "ROE (Settore Finanziario)"
+        if roe is not None:
+            return roe * 100.0, "ROE (Settore Finanziario)"
 
     fcf_s = get_statement_row(cf, ["Free Cash Flow", "FreeCashFlow"])
     if not fcf_s.empty:
@@ -250,44 +264,68 @@ def compute_croci(info, cf, bs):
     return (roe * 100.0 if roe is not None else None), "ROE (Fallback)"
 
 
-def get_clean_pe(info, info_limited=False):
-    if info_limited:
-        return None, "N/D (Rate-limit Yahoo)", None
+def get_clean_pe(info, inc, price, info_limited=False):
+    """Usa Forward/Trailing P/E da info; se bloccato o mancante, calcola il P/E dal bilancio."""
+    if not info_limited:
+        f_pe = info.get("forwardPE")
+        t_pe = info.get("trailingPE")
+        if f_pe is not None and f_pe > 0 and t_pe is not None and t_pe > 0:
+            ratio = f_pe / t_pe
+            if ratio < 0.40 or ratio > 2.50:
+                msg = f"Anomalia Yahoo Finance: Forward P/E ({f_pe:.1f}x) diverge troppo dal Trailing P/E ({t_pe:.1f}x). Applicato il Trailing P/E."
+                return t_pe, f"Trailing {t_pe:.1f}x (Fwd {f_pe:.1f}x scartato)", msg
+            return f_pe, f"Fwd {f_pe:.1f}x | Trail {t_pe:.1f}x", None
+        if f_pe is not None and f_pe > 0:
+            return f_pe, f"Fwd {f_pe:.1f}x", None
+        if t_pe is not None and t_pe > 0:
+            return t_pe, f"Trailing {t_pe:.1f}x", None
 
-    f_pe = info.get("forwardPE")
-    t_pe = info.get("trailingPE")
-    if f_pe is not None and f_pe > 0 and t_pe is not None and t_pe > 0:
-        ratio = f_pe / t_pe
-        if ratio < 0.40 or ratio > 2.50:
-            msg = f"Anomalia Yahoo Finance: Forward P/E ({f_pe:.1f}x) diverge troppo dal Trailing P/E ({t_pe:.1f}x). Applicato il Trailing P/E."
-            return t_pe, f"Trailing {t_pe:.1f}x (Fwd {f_pe:.1f}x scartato)", msg
-        return f_pe, f"Fwd {f_pe:.1f}x | Trail {t_pe:.1f}x", None
-    if f_pe is not None and f_pe > 0:
-        return f_pe, f"Fwd {f_pe:.1f}x", None
-    if t_pe is not None and t_pe > 0:
-        return t_pe, f"Trailing {t_pe:.1f}x", None
+    # Fallback 1: Prezzo / Diluted EPS dal conto economico
+    eps_s = get_statement_row(inc, ["Diluted EPS", "Basic EPS"])
+    if not eps_s.empty and eps_s.iloc[-1] > 0 and price is not None and price > 0:
+        calc_pe = float(price / eps_s.iloc[-1])
+        return calc_pe, f"Trailing {calc_pe:.1f}x (da Bilancio)", None
+
+    # Fallback 2: Market Cap / Utile Netto
+    mcap = info.get("marketCap")
+    ni_s = get_statement_row(inc, ["Net Income", "Net Income Common Stockholders"])
+    if mcap is not None and mcap > 0 and not ni_s.empty and ni_s.iloc[-1] > 0:
+        calc_pe = float(mcap / ni_s.iloc[-1])
+        return calc_pe, f"Trailing {calc_pe:.1f}x (MCap/Utile)", None
+
+    if info_limited:
+        return None, "N/D (Bilancio non disponibile)", None
     return None, "N/A o Utili negativi", "Utili negativi o assenti: penalizzazione applicata sul pilastro Valutazione."
 
 
 def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, mar_annual):
     info = single_data["info"]
     info_limited = single_data.get("info_limited", False)
+    inc = single_data["financials"]
     cf = single_data["cashflow"]
     bs = single_data["balance_sheet"]
     ed = single_data["earnings_dates"]
 
+    # Serie prezzi target
+    p_df = single_data["prices"]
+    if p_df.empty or ticker not in p_df.columns or p_df[ticker].dropna().shape[0] < 60:
+        return None
+    s_price = p_df[ticker].dropna()
+    rets = s_price.pct_change().dropna()
+    current_price = info.get("currentPrice") or info.get("regularMarketPrice") or float(s_price.iloc[-1])
+
     flags = []
     if info_limited:
-        flags.append("Yahoo Finance ha limitato temporaneamente l'endpoint dei fondamentali (t.info). Premi 'Svuota Cache & Riprova' tra qualche secondo.")
+        flags.append("Endpoint rapido Yahoo (t.info) limitato: P/E e crescita ricavi ricostruiti direttamente dai bilanci annuali.")
 
     # 1. Valutazione
-    pe_used, val_display, pe_flag = get_clean_pe(info, info_limited)
+    pe_used, val_display, pe_flag = get_clean_pe(info, inc, current_price, info_limited)
     if pe_flag:
         flags.append(pe_flag)
-    if info_limited:
-        val_score = 50.0
+    if pe_used is not None:
+        val_score = linear_score(pe_used, low=10.0, high=45.0, invert=True)
     else:
-        val_score = 15.0 if pe_used is None else linear_score(pe_used, low=10.0, high=45.0, invert=True)
+        val_score = 50.0 if info_limited else 15.0
 
     # 2. Qualità Cassa
     croci_val, croci_label = compute_croci(info, cf, bs)
@@ -299,9 +337,16 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, mar_a
         cash_score = linear_score(croci_val, low=0.0, high=25.0, invert=False)
         cash_display = f"{croci_val:.1f}% ({croci_label})"
 
-    # 3. Crescita & Stime
+    # 3. Crescita & Stime (con fallback YoY da Total Revenue se t.info è bloccato)
     rev_growth = info.get("revenueGrowth")
     rev_pct = rev_growth * 100.0 if rev_growth is not None else None
+    rev_note = ""
+    if rev_pct is None:
+        rev_s = get_statement_row(inc, ["Total Revenue", "Operating Revenue"])
+        if len(rev_s) >= 2 and rev_s.iloc[-2] > 0:
+            rev_pct = float((rev_s.iloc[-1] / rev_s.iloc[-2] - 1.0) * 100.0)
+            rev_note = " YoY"
+
     avg_surprise = None
     if ed is not None and not ed.empty and "Surprise(%)" in ed.columns:
         valid_surp = ed["Surprise(%)"].dropna().head(4)
@@ -312,19 +357,12 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, mar_a
     s_surp = linear_score(avg_surprise, low=-10.0, high=15.0) if avg_surprise is not None else None
     if s_rev is not None and s_surp is not None:
         growth_score = 0.6 * s_rev + 0.4 * s_surp
-        growth_display = f"Ricavi {rev_pct:+.1f}% | Surprise {avg_surprise:+.1f}%"
+        growth_display = f"Ricavi{rev_note} {rev_pct:+.1f}% | Surprise {avg_surprise:+.1f}%"
     elif s_rev is not None:
         growth_score = s_rev
-        growth_display = f"Ricavi {rev_pct:+.1f}% (Surprise N/D)"
+        growth_display = f"Ricavi{rev_note} {rev_pct:+.1f}% (Surprise N/D)"
     else:
         growth_score, growth_display = 50.0, "N/A"
-
-    # Serie prezzi target
-    p_df = single_data["prices"]
-    if p_df.empty or ticker not in p_df.columns or p_df[ticker].dropna().shape[0] < 60:
-        return None
-    s_price = p_df[ticker].dropna()
-    rets = s_price.pct_change().dropna()
 
     # 4. Rischio (Sortino)
     mar_daily = (1.0 + mar_annual) ** (1.0 / 252.0) - 1.0
@@ -397,7 +435,7 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, mar_a
         "name": info.get("shortName", ticker),
         "sector": info.get("sector", "N/A"),
         "currency": info.get("currency", ""),
-        "price": info.get("currentPrice") or info.get("regularMarketPrice") or float(s_price.iloc[-1])
+        "price": current_price
     }
 
 
@@ -476,6 +514,7 @@ with st.sidebar:
     st.button("Analizza Titolo", type="primary", use_container_width=True)
     if st.button("🔄 Svuota Cache & Riprova", use_container_width=True):
         st.cache_data.clear()
+        st.session_state.pop("peer_result", None)
         st.rerun()
 
     st.divider()
@@ -967,7 +1006,7 @@ with tab_peer:
                 df_peer = pd.DataFrame(rows)
 
                 # Percentili cross-sectional nel settore (0 -> 100)
-                r_pe = df_peer["P/E"].rank(ascending=False, pct=True).fillna(0.25) * 100.0
+                r_pe = df_peer["P/E"].rank(ascending=False, pct=True).fillna(0.50) * 100.0
                 r_croci = df_peer["CROCI (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
                 r_grow = df_peer["Crescita Ricavi (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
                 r_risk = df_peer["Sortino 3Y"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
@@ -1001,7 +1040,6 @@ with tab_peer:
         sec_name = pr["sector"]
         tgt = pr["target"]
 
-        # Banner confronto diretto Titolo vs Mediana di Settore
         if tgt in df_show["Ticker"].values:
             tgt_row = df_show[df_show["Ticker"] == tgt].iloc[0]
             peers_only = df_show[df_show["Ticker"] != tgt]
@@ -1055,14 +1093,20 @@ with tab_peer:
 
         st.subheader(f"Mappa Comparativa — {sec_name}")
         axis_opts = ["P/E", "CROCI (%)", "Crescita Ricavi (%)", "Sortino 3Y", "Mom 12-1M (%)", "Max DD (%)", "Score Settoriale"]
+        valid_axes = [col for col in axis_opts if df_show[col].notna().sum() >= 2]
+        default_x = axis_opts.index(valid_axes[0]) if valid_axes else 0
+        default_y = axis_opts.index(valid_axes[1]) if len(valid_axes) > 1 else 1
+
         s1, s2 = st.columns(2)
         with s1:
-            x_col = st.selectbox("Asse X", axis_opts, index=0)
+            x_col = st.selectbox("Asse X", axis_opts, index=default_x)
         with s2:
-            y_col = st.selectbox("Asse Y", axis_opts, index=1)
+            y_col = st.selectbox("Asse Y", axis_opts, index=default_y)
 
         plot_df = df_show.dropna(subset=[x_col, y_col])
-        if not plot_df.empty:
+        if plot_df.empty:
+            st.warning(f"Dati mancanti per la coppia **{x_col}** / **{y_col}**. Seleziona un'altra metrica dai menu qui sopra.")
+        else:
             fig_sc = px.scatter(
                 plot_df,
                 x=x_col,
@@ -1075,7 +1119,6 @@ with tab_peer:
             )
             fig_sc.update_traces(textposition="top center", marker=dict(size=13, line=dict(width=1, color="#0D1117")))
 
-            # Evidenzia con una stella il titolo target
             tgt_plot = plot_df[plot_df["Ticker"] == tgt]
             if not tgt_plot.empty:
                 fig_sc.add_trace(go.Scatter(
