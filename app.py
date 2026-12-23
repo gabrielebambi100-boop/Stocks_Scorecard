@@ -20,7 +20,7 @@ STANDARD_WEIGHTS = {
     "Qualità Cassa": 0.20,
     "Crescita & Stime": 0.15,
     "Rischio (Downside)": 0.15,
-    "Struttura POC (5Y)": 0.20,
+    "Struttura POC": 0.20,
     "Portfolio Fit": 0.15,
 }
 
@@ -87,13 +87,7 @@ def linear_score(value, low, high, invert=False):
 
 
 def score_poc_distance(dist_pct):
-    """
-    Curva asimmetrica sulla distanza % dal POC:
-      - Appena sopra (0% .. +15%): 85..100 (supporto immediato sotto il prezzo)
-      - Molto sopra (> +20%): scende verso 50 (aria sotto il prezzo)
-      - Poco sotto (-15% .. -1%): 12..25 (muro di volumi subito sopra la testa)
-      - Molto sotto (< -25%): risale verso 48 (spazio di rimbalzo libero, neutro)
-    """
+    """Curva asimmetrica sulla distanza % dal POC."""
     if dist_pct is None or pd.isna(dist_pct) or np.isinf(dist_pct):
         return 50.0
     x_pts = [-40.0, -25.0, -15.0, -8.0, -1.5, 0.0, 7.0, 15.0, 25.0, 45.0]
@@ -101,14 +95,16 @@ def score_poc_distance(dist_pct):
     return float(np.interp(dist_pct, x_pts, y_pts))
 
 
-def compute_volume_profile(hist_wk, n_bins=55):
-    """Calcola Volume Profile (Dollar Volume) su candele settimanali 5Y, estraendo POC e Value Area 70%."""
-    if hist_wk is None or hist_wk.empty or len(hist_wk) < 20:
+def compute_volume_profile(hist_wk, lookback_years=5, n_bins=55, use_dollar_volume=True):
+    """Calcola Volume Profile su candele settimanali tagliate sugli ultimi `lookback_years` anni."""
+    if hist_wk is None or hist_wk.empty:
         return None
 
-    df = hist_wk[["High", "Low", "Close", "Volume"]].dropna()
+    cutoff = hist_wk.index.max() - pd.DateOffset(years=int(lookback_years))
+    sliced = hist_wk.loc[hist_wk.index >= cutoff]
+    df = sliced[["High", "Low", "Close", "Volume"]].dropna()
     df = df[df["Volume"] > 0]
-    if len(df) < 20:
+    if len(df) < 12:
         return None
 
     p_min = float(df["Low"].min())
@@ -116,9 +112,9 @@ def compute_volume_profile(hist_wk, n_bins=55):
     if p_max <= p_min:
         return None
 
-    edges = np.linspace(p_min, p_max, n_bins + 1)
+    edges = np.linspace(p_min, p_max, int(n_bins) + 1)
     centers = 0.5 * (edges[:-1] + edges[1:])
-    vol_bins = np.zeros(n_bins, dtype=float)
+    vol_bins = np.zeros(int(n_bins), dtype=float)
 
     highs = df["High"].values
     lows = df["Low"].values
@@ -127,14 +123,14 @@ def compute_volume_profile(hist_wk, n_bins=55):
 
     for hi, lo, cl, v in zip(highs, lows, closes, vols):
         typ_p = (hi + lo + cl) / 3.0
-        dollar_v = v * typ_p
+        weight_v = (v * typ_p) if use_dollar_volume else v
         mask = (edges[1:] >= lo) & (edges[:-1] <= hi)
         cnt = int(mask.sum())
         if cnt > 0:
-            vol_bins[mask] += dollar_v / cnt
+            vol_bins[mask] += weight_v / cnt
         else:
-            idx = int(np.clip(np.searchsorted(edges, cl) - 1, 0, n_bins - 1))
-            vol_bins[idx] += dollar_v
+            idx = int(np.clip(np.searchsorted(edges, cl) - 1, 0, int(n_bins) - 1))
+            vol_bins[idx] += weight_v
 
     total_vol = float(vol_bins.sum())
     if total_vol <= 0:
@@ -143,12 +139,12 @@ def compute_volume_profile(hist_wk, n_bins=55):
     poc_idx = int(np.argmax(vol_bins))
     poc_price = float(centers[poc_idx])
 
-    # Value Area (70% del Dollar Volume espandendo dal POC)
+    # Value Area (70% del volume espandendo dal POC)
     acc = vol_bins[poc_idx]
     lo_i = hi_i = poc_idx
-    while acc < 0.70 * total_vol and (lo_i > 0 or hi_i < n_bins - 1):
+    while acc < 0.70 * total_vol and (lo_i > 0 or hi_i < int(n_bins) - 1):
         v_down = vol_bins[lo_i - 1] if lo_i > 0 else -1.0
-        v_up = vol_bins[hi_i + 1] if hi_i < n_bins - 1 else -1.0
+        v_up = vol_bins[hi_i + 1] if hi_i < int(n_bins) - 1 else -1.0
         if v_up >= v_down:
             hi_i += 1
             acc += vol_bins[hi_i]
@@ -162,7 +158,11 @@ def compute_volume_profile(hist_wk, n_bins=55):
         "poc_price": poc_price,
         "val_price": float(edges[lo_i]),
         "vah_price": float(edges[hi_i + 1]),
-        "weekly_close": df["Close"]
+        "weekly_close": df["Close"],
+        "start_date": df.index.min(),
+        "end_date": df.index.max(),
+        "high_window": p_max,
+        "low_window": p_min
     }
 
 
@@ -227,9 +227,9 @@ def _fetch_single_cached(ticker_symbol):
     prices = normalize_tz_index(hist_d[["Close"]].rename(columns={"Close": ticker_symbol}).dropna())
     last_close = float(prices[ticker_symbol].iloc[-1])
 
-    # Serie settimanale 5Y (per Volume Profile & POC)
+    # Serie settimanale fino a 10Y (tagliata poi dinamicamente dalla finestra POC)
     try:
-        hist_wk = normalize_tz_index(t.history(period="5y", interval="1wk", auto_adjust=True))
+        hist_wk = normalize_tz_index(t.history(period="10y", interval="1wk", auto_adjust=True))
     except Exception:
         hist_wk = pd.DataFrame()
 
@@ -387,7 +387,7 @@ def get_clean_pe(info, inc, price, info_limited=False):
     return None, "N/A o Utili negativi", "Utili negativi o assenti: penalizzazione applicata sul pilastro Valutazione."
 
 
-def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices):
+def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_years=5, poc_bins=55, use_dollar_vol=True):
     info = single_data["info"]
     info_limited = single_data.get("info_limited", False)
     inc = single_data["financials"]
@@ -466,31 +466,31 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices):
     if down_vol_pct > 30.0:
         flags.append(f"Volatilità negativa elevata ({down_vol_pct:.1f}% annua): calibrare con attenzione la size.")
 
-    # 5. Struttura Volumi & POC (5Y Weekly)
-    vp = compute_volume_profile(single_data.get("hist_wk"), n_bins=55)
+    # 5. Struttura Volumi & POC (finestra dinamica `poc_years`)
+    vp = compute_volume_profile(single_data.get("hist_wk"), lookback_years=poc_years, n_bins=poc_bins, use_dollar_volume=use_dollar_vol)
     if vp is not None:
         poc_price = vp["poc_price"]
         dist_poc_pct = float((current_price - poc_price) / poc_price * 100.0)
         poc_score = score_poc_distance(dist_poc_pct)
         pos_lbl = "sopra POC" if dist_poc_pct >= 0 else "sotto POC"
-        poc_display = f"POC {poc_price:.2f} ({dist_poc_pct:+.1f}% {pos_lbl})"
+        poc_display = f"POC {poc_years}Y: {poc_price:.2f} ({dist_poc_pct:+.1f}% {pos_lbl})"
 
         if -16.0 <= dist_poc_pct < 0.0:
-            flags.append(f"Prezzo schiacciato sotto il POC ({dist_poc_pct:+.1f}%): forte resistenza di volumi subito sopra.")
+            flags.append(f"Prezzo schiacciato sotto il POC {poc_years}Y ({dist_poc_pct:+.1f}%): resistenza di volumi subito sopra.")
         elif dist_poc_pct > 25.0:
-            flags.append(f"Prezzo esteso oltre il POC ({dist_poc_pct:+.1f}%): ampio vuoto di volumi sotto in caso di storno.")
+            flags.append(f"Prezzo esteso oltre il POC {poc_years}Y ({dist_poc_pct:+.1f}%): ampio spazio vuoto sotto in caso di storno.")
 
         if 0.0 <= dist_poc_pct <= 15.0 and curr_dd_pct <= -20.0:
             setup_signal = (
                 f"🎯 **Zona Setup POC attiva:** titolo in drawdown del **{curr_dd_pct:.1f}%** dai massimi 3Y "
-                f"e appoggiato subito sopra il POC 5Y (**{dist_poc_pct:+.1f}%**). "
-                "Verifica su TradingView il Fixed Range Volume Profile e l'eventuale rottura di congestione/wick."
+                f"e appoggiato subito sopra il POC {poc_years}Y (**{dist_poc_pct:+.1f}%**). "
+                "Controlla nella tab **Volume Profile & POC** e fai il double-check su TradingView."
             )
     else:
         poc_price = None
         dist_poc_pct = None
         poc_score = 50.0
-        poc_display = "Dati settimanali 5Y non disponibili"
+        poc_display = "Dati settimanali non disponibili"
 
     # 6. Portfolio Fit
     valid_port = [p for p in portfolio_tickers if p in port_prices.columns and p != ticker]
@@ -519,7 +519,7 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices):
         "Qualità Cassa": {"score": cash_score, "detail": cash_display},
         "Crescita & Stime": {"score": growth_score, "detail": growth_display},
         "Rischio (Downside)": {"score": risk_score, "detail": risk_display},
-        "Struttura POC (5Y)": {"score": poc_score, "detail": poc_display},
+        "Struttura POC": {"score": poc_score, "detail": poc_display},
         "Portfolio Fit": {"score": fit_score, "detail": fit_display},
     }
 
@@ -608,7 +608,7 @@ def portfolio_stats(rets_df, weights_arr, mar_annual=0.02):
 
 
 # ==========================================
-# SIDEBAR (PESI BLOCCATI)
+# SIDEBAR (PESI BLOCCATI + FINESTRA POC)
 # ==========================================
 with st.sidebar:
     st.title("⚙️ Parametri Modello")
@@ -619,6 +619,21 @@ with st.sidebar:
         placeholder="Lascia vuoto per escludere Portfolio Fit",
         help="Usato per Portfolio Fit e per il simulatore Prima/Dopo."
     )
+
+    st.divider()
+    st.subheader("Impostazioni Volume Profile")
+    poc_years = st.slider(
+        "Finestra POC (Anni)",
+        min_value=1, max_value=10, value=5, step=1,
+        help="Allunga o accorcia lo storico settimanale su cui viene calcolato il POC in tutta l'app."
+    )
+    poc_mode = st.radio(
+        "Pesatura volumi",
+        options=["Dollar Volume", "Volume puro (TradingView)"],
+        index=0,
+        help="Dollar Volume pesa il capitale scambiato; Volume puro replica l'impostazione standard di TradingView."
+    )
+    use_dollar_vol = (poc_mode == "Dollar Volume")
 
     st.button("Analizza Titolo", type="primary", use_container_width=True)
     if st.button("🔄 Svuota Cache & Riprova", use_container_width=True):
@@ -644,22 +659,26 @@ st.title("📊 Systematic Equity Scorecard")
 port_list = [p.strip().upper() for p in portfolio_input.split(",") if p.strip()]
 all_for_port = tuple(dict.fromkeys([ticker_input] + port_list))
 
-with st.spinner(f"Scaricamento dati, bilanci e Volume Profile 5Y per {ticker_input}..."):
+with st.spinner(f"Scaricamento dati, bilanci e storico 10Y per {ticker_input}..."):
     single_data = fetch_single_ticker_data(ticker_input)
     port_prices = fetch_portfolio_prices(all_for_port) if port_list else pd.DataFrame()
 
-tab_score, tab_fin, tab_port, tab_peer = st.tabs([
-    "📊 Scorecard & POC",
+tab_score, tab_poc, tab_fin, tab_port, tab_peer = st.tabs([
+    "📊 Scorecard Titolo",
+    "📉 Volume Profile & POC",
     "📑 Bilanci & Reverse DCF",
     "⚖️ Impatto Portafoglio",
-    "🔍 Screener Settoriale & POC"
+    "🔍 Screener Settoriale"
 ])
 
-res = compute_scorecard(ticker_input, port_list, single_data, port_prices) if single_data else None
+res = compute_scorecard(
+    ticker_input, port_list, single_data, port_prices,
+    poc_years=poc_years, poc_bins=55, use_dollar_vol=use_dollar_vol
+) if single_data else None
 
 
 # ==========================================
-# TAB 1: SCORECARD TITOLO & VOLUME PROFILE
+# TAB 1: SCORECARD TITOLO
 # ==========================================
 with tab_score:
     if single_data is None:
@@ -775,78 +794,28 @@ with tab_score:
                 </div>
                 """, unsafe_allow_html=True)
 
-        # --- VOLUME PROFILE 5Y WEEKLY + CORRELAZIONE ---
         st.divider()
-        g1, g2 = st.columns([1.45, 1], gap="large")
-
+        g1, g2 = st.columns(2, gap="large")
         with g1:
-            st.subheader("Volume Profile 5Y Weekly & POC")
-            vp = res["volume_profile"]
-            if vp is not None:
-                fig_vp = go.Figure()
-                # Fascia Value Area (70% dei volumi)
-                fig_vp.add_hrect(
-                    y0=vp["val_price"], y1=vp["vah_price"],
-                    fillcolor="rgba(88, 166, 255, 0.08)",
-                    line_width=0,
-                    annotation_text="Value Area 70%",
-                    annotation_position="top left",
-                    annotation_font_color="#8B949E"
-                )
-                # Barre orizzontali del Volume Profile sovrapposte a destra
-                bar_colors = [
-                    "#F0883E" if abs(c - vp["poc_price"]) < 1e-6 else "rgba(88, 166, 255, 0.35)"
-                    for c in vp["centers"]
-                ]
-                fig_vp.add_trace(go.Bar(
-                    x=vp["volumes"],
-                    y=vp["centers"],
-                    orientation="h",
-                    xaxis="x2",
-                    marker_color=bar_colors,
-                    name="Dollar Volume",
-                    hoverinfo="skip",
-                    showlegend=False
-                ))
-                # Prezzo settimanale
-                fig_vp.add_trace(go.Scatter(
-                    x=vp["weekly_close"].index,
-                    y=vp["weekly_close"].values,
-                    mode="lines",
-                    name="Prezzo Weekly",
-                    line=dict(color="#E6EDF3", width=2)
-                ))
-                # Linea orizzontale POC
-                fig_vp.add_hline(
-                    y=vp["poc_price"],
-                    line_dash="dash",
-                    line_color="#F0883E",
-                    line_width=2,
-                    annotation_text=f"POC {vp['poc_price']:.2f}",
-                    annotation_position="bottom left",
-                    annotation_font_color="#F0883E"
-                )
-                max_v = float(vp["volumes"].max())
-                fig_vp.update_layout(
-                    template="plotly_dark",
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    plot_bgcolor="#0D1117",
-                    yaxis_title=f"Prezzo ({res['currency']})",
-                    xaxis=dict(domain=[0, 1]),
-                    xaxis2=dict(
-                        overlaying="x",
-                        side="top",
-                        showgrid=False,
-                        showticklabels=False,
-                        range=[max_v * 3.8, 0]  # Barre ancorate al bordo destro verso sinistra
-                    ),
-                    margin=dict(l=10, r=10, t=20, b=10),
-                    height=360,
-                    showlegend=False
-                )
-                st.plotly_chart(fig_vp, use_container_width=True)
-            else:
-                st.info("Storico settimanale a 5 anni non disponibile per calcolare il Volume Profile.")
+            st.subheader("Profilo di Drawdown (3 Anni)")
+            fig_dd = go.Figure()
+            fig_dd.add_trace(go.Scatter(
+                x=res["drawdown"].index,
+                y=res["drawdown"].values,
+                fill="tozeroy",
+                line=dict(color="#F85149", width=1.5),
+                fillcolor="rgba(248, 81, 73, 0.2)",
+                name="Drawdown %"
+            ))
+            fig_dd.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="#0D1117",
+                yaxis_title="Drawdown (%)",
+                margin=dict(l=10, r=10, t=10, b=10),
+                height=320
+            )
+            st.plotly_chart(fig_dd, use_container_width=True)
 
         with g2:
             st.subheader("Matrice di Correlazione col Portafoglio")
@@ -861,7 +830,7 @@ with tab_score:
                     template="plotly_dark",
                     paper_bgcolor="rgba(0,0,0,0)",
                     margin=dict(l=10, r=10, t=10, b=10),
-                    height=360
+                    height=320
                 )
                 st.plotly_chart(fig_corr, use_container_width=True)
             else:
@@ -869,7 +838,159 @@ with tab_score:
 
 
 # ==========================================
-# TAB 2: RADIOGRAFIA BILANCI & REVERSE DCF
+# TAB 2: VOLUME PROFILE & POC (DEDICATA)
+# ==========================================
+with tab_poc:
+    if single_data is None or res is None:
+        st.warning("Seleziona un ticker valido nella sidebar.")
+    else:
+        st.subheader(f"Volume Profile Weekly ({poc_years} Anni) & Livelli POC — {ticker_input}")
+
+        ctrl1, ctrl2 = st.columns([1.2, 2.2])
+        with ctrl1:
+            n_bins_ui = st.slider("Risoluzione fasce di prezzo (bins)", 25, 100, 55, 5)
+        with ctrl2:
+            st.caption(
+                f"Modalità attiva: **{poc_mode}** su finestra di **{poc_years} anni** (modificabile dalla sidebar). "
+                "Per il double-check su TradingView, imposta Fixed Range Volume Profile sulle stesse date e scegli *Volume puro* nella sidebar."
+            )
+
+        vp = compute_volume_profile(
+            single_data.get("hist_wk"),
+            lookback_years=poc_years,
+            n_bins=n_bins_ui,
+            use_dollar_volume=use_dollar_vol
+        )
+
+        if vp is None:
+            st.warning("Storico settimanale insufficiente per calcolare il Volume Profile.")
+        else:
+            cur_p = res["price"]
+            dist_poc = (cur_p - vp["poc_price"]) / vp["poc_price"] * 100.0
+            poc_sc = score_poc_distance(dist_poc)
+            dd_win = (cur_p / vp["high_window"] - 1.0) * 100.0
+
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("Prezzo POC", f"{vp['poc_price']:.2f} {res['currency']}")
+            k2.metric("Distanza dal POC", f"{dist_poc:+.1f}%", delta="Sopra supporto" if dist_poc >= 0 else "Sotto resistenza", delta_color="normal" if dist_poc >= 0 else "inverse")
+            k3.metric("Score POC", f"{poc_sc:.0f}/100")
+            k4.metric("Value Area (70%)", f"{vp['val_price']:.1f} – {vp['vah_price']:.1f}")
+            k5.metric(f"Drawdown da Max {poc_years}Y", f"{dd_win:.1f}%")
+
+            st.caption(f"Intervallo esatto analizzato: **{vp['start_date'].strftime('%Y-%m-%d')}** → **{vp['end_date'].strftime('%Y-%m-%d')}**")
+
+            # Grafico principale Prezzo Weekly + Volume Profile laterale
+            fig_vp = go.Figure()
+            fig_vp.add_hrect(
+                y0=vp["val_price"], y1=vp["vah_price"],
+                fillcolor="rgba(88, 166, 255, 0.08)",
+                line_width=0,
+                annotation_text="Value Area 70%",
+                annotation_position="top left",
+                annotation_font_color="#8B949E"
+            )
+            bar_colors = [
+                "#F0883E" if abs(c - vp["poc_price"]) < 1e-6 else "rgba(88, 166, 255, 0.38)"
+                for c in vp["centers"]
+            ]
+            fig_vp.add_trace(go.Bar(
+                x=vp["volumes"],
+                y=vp["centers"],
+                orientation="h",
+                xaxis="x2",
+                marker_color=bar_colors,
+                name="Volume Profile",
+                hoverinfo="skip",
+                showlegend=False
+            ))
+            fig_vp.add_trace(go.Scatter(
+                x=vp["weekly_close"].index,
+                y=vp["weekly_close"].values,
+                mode="lines",
+                name="Chiusura Weekly",
+                line=dict(color="#E6EDF3", width=2.2)
+            ))
+            fig_vp.add_hline(
+                y=vp["poc_price"],
+                line_dash="dash",
+                line_color="#F0883E",
+                line_width=2,
+                annotation_text=f"POC {vp['poc_price']:.2f}",
+                annotation_position="bottom left",
+                annotation_font_color="#F0883E"
+            )
+            fig_vp.add_hline(
+                y=vp["vah_price"],
+                line_dash="dot",
+                line_color="#58A6FF",
+                line_width=1,
+                annotation_text=f"VAH {vp['vah_price']:.2f}",
+                annotation_position="top right",
+                annotation_font_color="#58A6FF"
+            )
+            fig_vp.add_hline(
+                y=vp["val_price"],
+                line_dash="dot",
+                line_color="#58A6FF",
+                line_width=1,
+                annotation_text=f"VAL {vp['val_price']:.2f}",
+                annotation_position="bottom right",
+                annotation_font_color="#58A6FF"
+            )
+            max_v = float(vp["volumes"].max())
+            fig_vp.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="#0D1117",
+                yaxis_title=f"Prezzo ({res['currency']})",
+                xaxis=dict(domain=[0, 1]),
+                xaxis2=dict(
+                    overlaying="x",
+                    side="top",
+                    showgrid=False,
+                    showticklabels=False,
+                    range=[max_v * 3.5, 0]
+                ),
+                margin=dict(l=10, r=10, t=20, b=10),
+                height=440,
+                showlegend=False
+            )
+            st.plotly_chart(fig_vp, use_container_width=True)
+
+            # Grafico della curva di scoring asimmetrica con posizione attuale del titolo
+            st.subheader("Posizione del titolo sulla Curva di Scoring POC")
+            xs = np.linspace(-40, 45, 250)
+            ys = [score_poc_distance(x) for x in xs]
+            clamped_x = float(np.clip(dist_poc, -40.0, 45.0))
+
+            fig_curve = go.Figure()
+            fig_curve.add_vrect(x0=0, x1=15, fillcolor="rgba(46, 160, 67, 0.14)", line_width=0, annotation_text="Zona Ideale (+0% / +15%)", annotation_position="top")
+            fig_curve.add_vrect(x0=-15, x1=0, fillcolor="rgba(248, 81, 73, 0.14)", line_width=0, annotation_text="Resistenza Immediata", annotation_position="top")
+            fig_curve.add_trace(go.Scatter(x=xs, y=ys, mode="lines", name="Curva Score POC", line=dict(color="#58A6FF", width=2.5)))
+            fig_curve.add_trace(go.Scatter(
+                x=[clamped_x], y=[poc_sc],
+                mode="markers+text",
+                text=[f"{ticker_input} ({dist_poc:+.1f}%)"],
+                textposition="top center",
+                name=ticker_input,
+                marker=dict(size=14, color="#F0883E", line=dict(width=2, color="#FFFFFF"))
+            ))
+            fig_curve.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="#0D1117",
+                xaxis_title="Distanza Prezzo dal POC (%)",
+                yaxis_title="Punteggio POC (0–100)",
+                yaxis=dict(range=[0, 108]),
+                margin=dict(l=10, r=10, t=20, b=10),
+                height=290,
+                showlegend=False
+            )
+            st.plotly_chart(fig_curve, use_container_width=True)
+
+
+# ==========================================
+# TAB 3: RADIOGRAFIA BILANCI & REVERSE DCF
 # ==========================================
 with tab_fin:
     if single_data is None:
@@ -1005,7 +1126,7 @@ with tab_fin:
 
 
 # ==========================================
-# TAB 3: SIMULATORE IMPATTO PORTAFOGLIO
+# TAB 4: SIMULATORE IMPATTO PORTAFOGLIO
 # ==========================================
 with tab_port:
     st.subheader(f"Simulatore Prima / Dopo: Aggiungere {ticker_input} al Portafoglio")
@@ -1094,11 +1215,11 @@ with tab_port:
 
 
 # ==========================================
-# TAB 4: SCREENER SETTORIALE & POC SCANNER
+# TAB 5: SCREENER SETTORIALE (11 SETTORI GICS)
 # ==========================================
 with tab_peer:
-    st.subheader("Screener Settoriale & POC Scanner (11 Settori GICS)")
-    st.caption("Confronta il titolo con i 10 leader del settore su bilanci, rischio puro e posizionamento rispetto al POC 5Y.")
+    st.subheader(f"Screener Settoriale & POC Scanner (Finestra POC: {poc_years}Y)")
+    st.caption("Confronta il titolo con i 10 leader del settore su bilanci, rischio puro e distanza dal POC.")
 
     sector_options = list(SECTOR_PEERS.keys()) + ["Personalizzato"]
     detected_sector = res["sector"] if (res is not None and res["sector"] in SECTOR_PEERS) else "Technology"
@@ -1142,12 +1263,15 @@ with tab_peer:
             st.warning("Servono almeno 3 ticker per calcolare un ranking relativo sensato.")
         else:
             rows = []
-            prog = st.progress(0.0, text=f"Analisi settore {selected_sector} e POC 5Y in corso...")
+            prog = st.progress(0.0, text=f"Analisi settore {selected_sector} e POC {poc_years}Y in corso...")
             for i, tk in enumerate(peer_list):
                 d = fetch_single_ticker_data(tk)
                 time.sleep(0.35)
                 if d is not None:
-                    sc = compute_scorecard(tk, [], d, pd.DataFrame())
+                    sc = compute_scorecard(
+                        tk, [], d, pd.DataFrame(),
+                        poc_years=poc_years, poc_bins=55, use_dollar_vol=use_dollar_vol
+                    )
                     if sc is not None:
                         rows.append({
                             "Ticker": tk,
@@ -1168,20 +1292,19 @@ with tab_peer:
             else:
                 df_peer = pd.DataFrame(rows)
 
-                # Percentili cross-sectional per i pilastri monotoni + Score POC asimmetrico diretto
                 r_pe = df_peer["P/E"].rank(ascending=False, pct=True).fillna(0.50) * 100.0
                 r_croci = df_peer["CROCI (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
                 r_grow = df_peer["Crescita Ricavi (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
                 r_risk = df_peer["DownVol (%)"].rank(ascending=False, pct=True).fillna(0.50) * 100.0
                 r_poc = df_peer["Score POC"].fillna(50.0)
 
-                w5 = {k: STANDARD_WEIGHTS[k] / 0.85 for k in ["Valutazione", "Qualità Cassa", "Crescita & Stime", "Rischio (Downside)", "Struttura POC (5Y)"]}
+                w5 = {k: STANDARD_WEIGHTS[k] / 0.85 for k in ["Valutazione", "Qualità Cassa", "Crescita & Stime", "Rischio (Downside)", "Struttura POC"]}
                 df_peer["Score Settoriale"] = (
                     w5["Valutazione"] * r_pe +
                     w5["Qualità Cassa"] * r_croci +
                     w5["Crescita & Stime"] * r_grow +
                     w5["Rischio (Downside)"] * r_risk +
-                    w5["Struttura POC (5Y)"] * r_poc
+                    w5["Struttura POC"] * r_poc
                 ).round(1)
 
                 df_peer["Verdetto"] = np.where(
@@ -1194,7 +1317,8 @@ with tab_peer:
                 st.session_state["peer_result"] = {
                     "df": df_peer,
                     "sector": selected_sector,
-                    "target": ticker_input
+                    "target": ticker_input,
+                    "poc_years": poc_years
                 }
 
     if "peer_result" in st.session_state:
@@ -1202,6 +1326,7 @@ with tab_peer:
         df_show = pr["df"]
         sec_name = pr["sector"]
         tgt = pr["target"]
+        py = pr.get("poc_years", poc_years)
 
         if tgt in df_show["Ticker"].values:
             tgt_row = df_show[df_show["Ticker"] == tgt].iloc[0]
@@ -1232,9 +1357,9 @@ with tab_peer:
                 m4.metric("DownVol vs Mediana", "N/D")
 
             if pd.notna(tgt_row["Dist. POC (%)"]):
-                m5.metric("Dist. POC 5Y", f"{tgt_row['Dist. POC (%)']:+.1f}%", delta=f"Score POC: {tgt_row['Score POC']:.0f}/100")
+                m5.metric(f"Dist. POC {py}Y", f"{tgt_row['Dist. POC (%)']:+.1f}%", delta=f"Score POC: {tgt_row['Score POC']:.0f}/100")
             else:
-                m5.metric("Dist. POC 5Y", "N/D")
+                m5.metric(f"Dist. POC {py}Y", "N/D")
 
             st.write("")
 
