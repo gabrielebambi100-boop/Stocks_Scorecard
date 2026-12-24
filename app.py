@@ -90,11 +90,16 @@ def linear_score(value, low, high, invert=False):
 
 
 def score_poc_distance(dist_pct):
-    """Curva asimmetrica sulla distanza % dal POC."""
+    """
+    Curva a campana asimmetrica centrata sul cluster POC (-10% / +10%):
+      - Dentro il cluster (-10% .. +10%): 75..100 (picco a 0%..+5%, nessun gradino secco sullo zero)
+      - Lontano sopra (+20% .. +40%): scende verso 40..55 (supporto distante)
+      - Lontano sotto (-20% .. -35%): 18..25 (cluster volumetrico sopra la testa come resistenza)
+    """
     if dist_pct is None or pd.isna(dist_pct) or np.isinf(dist_pct):
         return 50.0
-    x_pts = [-40.0, -25.0, -15.0, -8.0, -1.5, 0.0, 7.0, 15.0, 25.0, 45.0]
-    y_pts = [ 48.0,  42.0,  15.0, 12.0, 20.0, 88.0, 100.0, 85.0, 60.0, 50.0]
+    x_pts = [-40.0, -30.0, -20.0, -12.0, -10.0, -5.0,  0.0,   5.0, 10.0, 15.0, 25.0, 40.0]
+    y_pts = [ 20.0,  18.0,  25.0,  62.0,  75.0, 90.0, 98.0, 100.0, 88.0, 72.0, 52.0, 40.0]
     return float(np.interp(dist_pct, x_pts, y_pts))
 
 
@@ -533,24 +538,30 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
     if down_vol_pct > 30.0:
         flags.append(f"Volatilità negativa elevata ({down_vol_pct:.1f}% annua): calibrare con attenzione la size.")
 
-    # 5. Struttura Volumi & POC
+    # 5. Struttura Volumi & POC (Logica Cluster -10% / +10%)
     vp = compute_volume_profile(single_data.get("hist_wk"), lookback_years=poc_years, n_bins=POC_BINS, use_dollar_volume=use_dollar_vol)
     if vp is not None:
         poc_price = vp["poc_price"]
         dist_poc_pct = float((current_price - poc_price) / poc_price * 100.0)
         poc_score = score_poc_distance(dist_poc_pct)
-        pos_lbl = "sopra POC" if dist_poc_pct >= 0 else "sotto POC"
-        poc_display = f"POC {poc_years}Y: {poc_price:.2f} ({dist_poc_pct:+.1f}% {pos_lbl})"
 
-        if -16.0 <= dist_poc_pct < 0.0:
-            flags.append(f"Prezzo schiacciato sotto il POC {poc_years}Y ({dist_poc_pct:+.1f}%): resistenza di volumi subito sopra.")
-        elif dist_poc_pct > 25.0:
-            flags.append(f"Prezzo esteso oltre il POC {poc_years}Y ({dist_poc_pct:+.1f}%): ampio spazio vuoto sotto in caso di storno.")
+        if -10.0 <= dist_poc_pct <= 10.0:
+            pos_lbl = "nel cluster"
+        elif dist_poc_pct > 10.0:
+            pos_lbl = "sopra POC"
+        else:
+            pos_lbl = "sotto POC"
+        poc_display = f"POC {poc_years}Y: {poc_price:.2f} ({dist_poc_pct:+.1f}% · {pos_lbl})"
 
-        if 0.0 <= dist_poc_pct <= 15.0 and curr_dd_pct <= -20.0:
+        if dist_poc_pct < -15.0:
+            flags.append(f"Prezzo lontano sotto il POC {poc_years}Y ({dist_poc_pct:+.1f}%): massa di volumi sopra la testa come resistenza.")
+        elif dist_poc_pct > 20.0:
+            flags.append(f"Prezzo lontano sopra il POC {poc_years}Y ({dist_poc_pct:+.1f}%): il supporto principale di volumi è distante in basso.")
+
+        if -10.0 <= dist_poc_pct <= 12.0 and curr_dd_pct <= -20.0:
             setup_signal = (
                 f"🎯 **Zona Setup POC attiva:** titolo in drawdown del **{curr_dd_pct:.1f}%** dai massimi 3Y "
-                f"e appoggiato subito sopra il POC {poc_years}Y (**{dist_poc_pct:+.1f}%**). "
+                f"e dentro il cluster del POC {poc_years}Y (**{dist_poc_pct:+.1f}%**). "
                 "Controlla nella tab **Volume Profile & POC** e fai il double-check su TradingView."
             )
     else:
@@ -929,7 +940,6 @@ with tab_score:
     elif res is None:
         st.error("Serie storica insufficiente (servono almeno 60 sedute di borsa).")
     else:
-        # Alert Event Risk: Trimestrale imminente (<= 14 giorni)
         if res["days_to_earn"] is not None and 0 <= res["days_to_earn"] <= 14:
             st.error(
                 f"📅 **Event Risk — Trimestrale tra {res['days_to_earn']} giorni "
@@ -1081,15 +1091,14 @@ with tab_poc:
 
         with st.expander("ℹ️ Cos'è il POC, cosa sono gli HVN e perché il punteggio funziona così?"):
             st.markdown("""
-            **POC (Point of Control):** è il livello di prezzo su cui si è concentrata la massa più alta di scambi nella finestra scelta. Funziona spesso da supporto o resistenza perché lì molti investitori hanno aperto le proprie posizioni.
+            **POC (Point of Control):** indica il centro della fascia di prezzo con il volume di scambi più alto nella finestra scelta. Nella pratica non agisce come una linea rigida al centesimo, ma come un **cluster volumetrico** (una zona di prezzo attorno al POC).
 
-            **HVN (High Volume Nodes — linee punteggiate gialle):** sono fino a 2 picchi secondari di volume ben separati dal POC principale. Servono a individuare il pavimento successivo se il POC cede, oppure il primo vero ostacolo sopra il prezzo durante un rimbalzo.
+            **HVN (High Volume Nodes — linee punteggiate gialle):** sono fino a 2 picchi secondari di volume ben separati dal POC principale. Mostrano il pavimento successivo se il POC cede, oppure il primo vero ostacolo sopra il prezzo durante un rimbalzo.
 
-            **Come leggere il punteggio POC (curva asimmetrica):**
-            * **Appena sopra (`0%` a `+15%`) → Score 85–100:** zona ideale. Il muro di volumi sta subito sotto il prezzo e fa da pavimento vicino in caso di discesa.
-            * **Molto sopra (`oltre +20%`) → Score 50–65:** il titolo si è allontanato molto dal suo supporto principale. Sotto il prezzo si apre uno spazio vuoto.
-            * **Poco sotto (`-15%` a `-1%`) → Score 12–25:** zona peggiore. Il muro di volumi sta subito sopra la testa e frena i rimbalzi.
-            * **Molto sotto (`oltre -25%`) → Score 40–50:** il prezzo è lontano dalla resistenza, quindi ha spazio libero per risalire prima di sbatterci contro (effetto neutro).
+            **Come leggere il punteggio POC (curva a campana sul cluster):**
+            * **Dentro il cluster (`-10%` a `+10%`) → Score 75–100:** zona ideale (picco tra `0%` e `+5%`). Anche se il prezzo sta leggermente sotto la linea esatta del POC (es. `-3%` o `-5%`), rimane dentro il cluster di volumi.
+            * **Lontano sopra (`+15%` a `+40%`) → Score 40–72:** il supporto principale è rimasto distante in basso e protegge meno in caso di correzione.
+            * **Lontano sotto (`-20%` a `-35%`) → Score 18–25:** zona più rischiosa. Il grosso del cluster volumetrico sta sopra la testa e può fare da muro di resistenza durante la risalita.
             """)
 
         vp = res["volume_profile"]
@@ -1102,14 +1111,16 @@ with tab_poc:
             poc_sc = score_poc_distance(dist_poc)
             dd_win = (cur_p / vp["high_window"] - 1.0) * 100.0
 
+            if -10.0 <= dist_poc <= 10.0:
+                poc_delta_txt, poc_delta_col = "Nel cluster POC", "normal"
+            elif dist_poc > 10.0:
+                poc_delta_txt, poc_delta_col = "Sopra il cluster", "off"
+            else:
+                poc_delta_txt, poc_delta_col = "Sotto il cluster", "inverse"
+
             k1, k2, k3, k4 = st.columns(4)
             k1.metric("POC Principale", f"{vp['poc_price']:.2f} {res['currency']}")
-            k2.metric(
-                "Distanza dal POC",
-                f"{dist_poc:+.1f}%",
-                delta="Sopra supporto" if dist_poc >= 0 else "Sotto resistenza",
-                delta_color="normal" if dist_poc >= 0 else "inverse"
-            )
+            k2.metric("Distanza dal POC", f"{dist_poc:+.1f}%", delta=poc_delta_txt, delta_color=poc_delta_col)
             k3.metric("Score POC", f"{poc_sc:.0f}/100")
             k4.metric(f"Drawdown da Max {poc_years}Y", f"{dd_win:.1f}%")
 
@@ -1121,14 +1132,14 @@ with tab_poc:
                     hvn_parts.append(f"**HVN #{idx_h}:** {hp:.2f} {res['currency']} ({dh:+.1f}%, nodo {pos} il prezzo)")
                 st.caption("Nodi secondari rilevati → " + "  ·  ".join(hvn_parts))
 
-            if 0.0 <= dist_poc <= 15.0:
-                st.success(f"**Lettura rapida:** {ticker_input} si trova appena sopra il POC ({dist_poc:+.1f}%). Il supporto principale di volumi è vicino e protegge la discesa.")
-            elif dist_poc > 15.0:
-                st.info(f"**Lettura rapida:** {ticker_input} quota distante sopra il POC ({dist_poc:+.1f}%). In caso di correzione il supporto principale resta lontano in basso.")
-            elif -15.0 <= dist_poc < 0.0:
-                st.error(f"**Lettura rapida:** {ticker_input} è schiacciato subito sotto il POC ({dist_poc:+.1f}%). La concentrazione di volumi fa da tappo immediato sopra il prezzo.")
+            if -10.0 <= dist_poc <= 10.0:
+                st.success(f"**Lettura rapida:** {ticker_input} si trova dentro il cluster del POC ({dist_poc:+.1f}%). La concentrazione di volumi è stretta attorno al prezzo.")
+            elif dist_poc > 10.0:
+                st.info(f"**Lettura rapida:** {ticker_input} quota sopra il cluster del POC ({dist_poc:+.1f}%). Più si allontana, meno il POC riesce a proteggere in caso di storno.")
+            elif -15.0 <= dist_poc < -10.0:
+                st.warning(f"**Lettura rapida:** {ticker_input} è appena sotto il bordo inferiore del cluster POC ({dist_poc:+.1f}%). Zona di transizione da monitorare.")
             else:
-                st.warning(f"**Lettura rapida:** {ticker_input} quota molto sotto il POC ({dist_poc:+.1f}%). Lo spazio di rimbalzo prima della resistenza principale è ampio (effetto neutro).")
+                st.error(f"**Lettura rapida:** {ticker_input} quota lontano sotto il POC ({dist_poc:+.1f}%). Il cluster principale di volumi sta sopra la testa come resistenza.")
 
             st.caption(
                 f"Modalità: **{poc_mode}** · {POC_BINS} fasce di prezzo · "
@@ -1204,13 +1215,13 @@ with tab_poc:
             st.plotly_chart(fig_vp, use_container_width=True)
 
             st.subheader("Posizione del titolo sulla Curva di Scoring POC")
-            xs = np.linspace(-40, 45, 250)
+            xs = np.linspace(-40, 40, 250)
             ys = [score_poc_distance(x) for x in xs]
-            clamped_x = float(np.clip(dist_poc, -40.0, 45.0))
+            clamped_x = float(np.clip(dist_poc, -40.0, 40.0))
 
             fig_curve = go.Figure()
-            fig_curve.add_vrect(x0=0, x1=15, fillcolor="rgba(46, 160, 67, 0.14)", line_width=0, annotation_text="Zona Ideale (+0% / +15%)", annotation_position="top")
-            fig_curve.add_vrect(x0=-15, x1=0, fillcolor="rgba(248, 81, 73, 0.14)", line_width=0, annotation_text="Resistenza Immediata", annotation_position="top")
+            fig_curve.add_vrect(x0=-10, x1=10, fillcolor="rgba(46, 160, 67, 0.14)", line_width=0, annotation_text="Cluster POC (-10% / +10%)", annotation_position="top")
+            fig_curve.add_vrect(x0=-35, x1=-15, fillcolor="rgba(248, 81, 73, 0.14)", line_width=0, annotation_text="POC Sopra la Testa", annotation_position="top")
             fig_curve.add_trace(go.Scatter(x=xs, y=ys, mode="lines", name="Curva Score POC", line=dict(color="#58A6FF", width=2.5)))
             fig_curve.add_trace(go.Scatter(
                 x=[clamped_x], y=[poc_sc],
