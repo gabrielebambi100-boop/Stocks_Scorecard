@@ -601,9 +601,10 @@ with st.sidebar:
     ticker_input = st.text_input("Ticker da analizzare", value="NVDA", help="Es. NVDA, GOOGL, MSFT, ASML.AS, RACE.MI").strip().upper()
     portfolio_input = st.text_input(
         "Il tuo portafoglio attuale (separati da virgola)",
-        value="MSFT, JPM, XOM, LLY",
+        value="SPY, GLD, TLT, SHY",
         placeholder="Lascia vuoto per escludere Portfolio Fit",
         help="Usato per Portfolio Fit e per il simulatore Prima/Dopo."
+    )
     )
 
     st.divider()
