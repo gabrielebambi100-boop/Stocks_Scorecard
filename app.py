@@ -605,7 +605,6 @@ with st.sidebar:
         placeholder="Lascia vuoto per escludere Portfolio Fit",
         help="Usato per Portfolio Fit e per il simulatore Prima/Dopo."
     )
-    )
 
     st.divider()
     st.subheader("Impostazioni Volume Profile")
