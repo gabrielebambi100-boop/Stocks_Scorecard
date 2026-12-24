@@ -1,4 +1,5 @@
 import time
+import datetime as dt
 import streamlit as st
 import yfinance as yf
 import pandas as pd
@@ -79,7 +80,7 @@ st.markdown("""
 
 
 # ==========================================
-# UTILITY DI SCORING E VOLUME PROFILE (POC)
+# UTILITY DI SCORING E VOLUME PROFILE (POC + HVN)
 # ==========================================
 def linear_score(value, low, high, invert=False):
     if value is None or pd.isna(value) or np.isinf(value):
@@ -98,7 +99,7 @@ def score_poc_distance(dist_pct):
 
 
 def compute_volume_profile(hist_wk, lookback_years=5, n_bins=POC_BINS, use_dollar_volume=True):
-    """Calcola Volume Profile su candele settimanali tagliate sugli ultimi `lookback_years` anni."""
+    """Calcola Volume Profile weekly, POC principale e fino a 2 nodi secondari (HVN)."""
     if hist_wk is None or hist_wk.empty:
         return None
 
@@ -114,9 +115,10 @@ def compute_volume_profile(hist_wk, lookback_years=5, n_bins=POC_BINS, use_dolla
     if p_max <= p_min:
         return None
 
-    edges = np.linspace(p_min, p_max, int(n_bins) + 1)
+    n_bins = int(n_bins)
+    edges = np.linspace(p_min, p_max, n_bins + 1)
     centers = 0.5 * (edges[:-1] + edges[1:])
-    vol_bins = np.zeros(int(n_bins), dtype=float)
+    vol_bins = np.zeros(n_bins, dtype=float)
 
     highs = df["High"].values
     lows = df["Low"].values
@@ -131,25 +133,101 @@ def compute_volume_profile(hist_wk, lookback_years=5, n_bins=POC_BINS, use_dolla
         if cnt > 0:
             vol_bins[mask] += weight_v / cnt
         else:
-            idx = int(np.clip(np.searchsorted(edges, cl) - 1, 0, int(n_bins) - 1))
+            idx = int(np.clip(np.searchsorted(edges, cl) - 1, 0, n_bins - 1))
             vol_bins[idx] += weight_v
 
-    if float(vol_bins.sum()) <= 0:
+    max_vol = float(vol_bins.max())
+    if max_vol <= 0:
         return None
 
     poc_idx = int(np.argmax(vol_bins))
     poc_price = float(centers[poc_idx])
 
+    # Estrazione fino a 2 picchi secondari (HVN) ben separati dal POC e tra loro
+    min_sep = max(5, int(n_bins * 0.12))
+    min_vol_thresh = 0.35 * max_vol
+
+    local_peaks = []
+    for i in range(n_bins):
+        left_ok = (i == 0) or (vol_bins[i] >= vol_bins[i - 1])
+        right_ok = (i == n_bins - 1) or (vol_bins[i] >= vol_bins[i + 1])
+        if left_ok and right_ok and vol_bins[i] >= min_vol_thresh and i != poc_idx:
+            local_peaks.append(i)
+
+    local_peaks.sort(key=lambda idx: vol_bins[idx], reverse=True)
+
+    selected_idxs = [poc_idx]
+    hvn_idxs = []
+    for idx in local_peaks:
+        if all(abs(idx - s) >= min_sep for s in selected_idxs):
+            hvn_idxs.append(idx)
+            selected_idxs.append(idx)
+        if len(hvn_idxs) >= 2:
+            break
+
+    hvn_prices = [float(centers[i]) for i in hvn_idxs]
+
     return {
         "centers": centers,
         "volumes": vol_bins,
+        "poc_idx": poc_idx,
         "poc_price": poc_price,
+        "hvn_idxs": hvn_idxs,
+        "hvn_prices": hvn_prices,
         "weekly_close": df["Close"],
         "start_date": df.index.min(),
         "end_date": df.index.max(),
         "high_window": p_max,
         "low_window": p_min
     }
+
+
+def extract_next_earnings_date(cal, ed):
+    """Restituisce (data_prossimi_utili, giorni_mancanti) se disponibile una data futura."""
+    today = dt.date.today()
+    candidates = []
+
+    def add_candidate(val):
+        try:
+            if isinstance(val, pd.Timestamp):
+                d = val.date()
+            elif isinstance(val, dt.datetime):
+                d = val.date()
+            elif isinstance(val, dt.date):
+                d = val
+            else:
+                d = pd.to_datetime(val).date()
+            if d >= today:
+                candidates.append(d)
+        except Exception:
+            pass
+
+    # 1. Da ticker.calendar
+    if isinstance(cal, dict):
+        ed_val = cal.get("Earnings Date")
+        if isinstance(ed_val, (list, tuple, pd.Series, np.ndarray)):
+            for item in ed_val:
+                add_candidate(item)
+        elif ed_val is not None:
+            add_candidate(ed_val)
+    elif isinstance(cal, pd.DataFrame) and not cal.empty:
+        if "Earnings Date" in cal.index:
+            for item in cal.loc["Earnings Date"].values.flatten():
+                add_candidate(item)
+        elif "Earnings Date" in cal.columns:
+            for item in cal["Earnings Date"].values.flatten():
+                add_candidate(item)
+
+    # 2. Da ticker.earnings_dates
+    if isinstance(ed, pd.DataFrame) and not ed.empty:
+        for idx_val in ed.index:
+            add_candidate(idx_val)
+
+    if not candidates:
+        return None, None
+
+    next_date = min(candidates)
+    return next_date, (next_date - today).days
 
 
 def normalize_tz_index(df):
@@ -260,6 +338,10 @@ def _fetch_single_cached(ticker_symbol):
         ed = t.earnings_dates
     except Exception:
         ed = pd.DataFrame()
+    try:
+        cal = t.calendar
+    except Exception:
+        cal = None
 
     return {
         "info": info,
@@ -269,7 +351,8 @@ def _fetch_single_cached(ticker_symbol):
         "financials": inc,
         "cashflow": cf,
         "balance_sheet": bs,
-        "earnings_dates": ed
+        "earnings_dates": ed,
+        "calendar": cal
     }
 
 
@@ -377,6 +460,7 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
     cf = single_data["cashflow"]
     bs = single_data["balance_sheet"]
     ed = single_data["earnings_dates"]
+    cal = single_data.get("calendar")
 
     p_df = single_data["prices"]
     if p_df.empty or ticker not in p_df.columns or p_df[ticker].dropna().shape[0] < 60:
@@ -387,6 +471,8 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
 
     flags = []
     setup_signal = None
+    next_earn_date, days_to_earn = extract_next_earnings_date(cal, ed)
+
     if info_limited:
         flags.append("Endpoint rapido Yahoo (t.info) limitato: P/E e crescita ricavi ricostruiti direttamente dai bilanci annuali.")
 
@@ -510,6 +596,8 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
         "pillars": pillars,
         "flags": flags,
         "setup_signal": setup_signal,
+        "next_earn_date": next_earn_date,
+        "days_to_earn": days_to_earn,
         "volume_profile": vp,
         "drawdown": (cum / cum.cummax() - 1.0) * 100.0,
         "corr_matrix": corr_matrix,
@@ -533,7 +621,7 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
 
 
 # ==========================================
-# FUNZIONI REVERSE DCF & PORTAFOGLIO
+# FUNZIONI REVERSE DCF, PORTAFOGLIO & REPORT
 # ==========================================
 def solve_implied_fcf_growth(market_cap, base_fcf, wacc, term_g, years=10):
     if market_cap is None or base_fcf is None or market_cap <= 0 or base_fcf <= 0 or wacc <= term_g:
@@ -557,6 +645,128 @@ def solve_implied_fcf_growth(market_cap, base_fcf, wacc, term_g, years=10):
         else:
             hi = mid
     return 0.5 * (lo + hi)
+
+
+def extract_financial_kpis(single_data):
+    """Estrae i KPI sintetici di bilancio e Reverse DCF (WACC 10%, g_term 2.5%) per tab e report."""
+    inc = single_data["financials"]
+    cf = single_data["cashflow"]
+    bs = single_data["balance_sheet"]
+    info = single_data["info"]
+
+    rev_s = get_statement_row(inc, ["Total Revenue", "Operating Revenue"])
+    ni_s = get_statement_row(inc, ["Net Income", "Net Income Common Stockholders"])
+    ebitda_s = get_statement_row(inc, ["EBITDA", "Normalized EBITDA"])
+    fcf_s = get_statement_row(cf, ["Free Cash Flow", "FreeCashFlow"])
+    if fcf_s.empty:
+        ocf_s = get_statement_row(cf, ["Operating Cash Flow"])
+        capex_s = get_statement_row(cf, ["Capital Expenditure"])
+        if not ocf_s.empty and not capex_s.empty:
+            cy = ocf_s.index.intersection(capex_s.index)
+            fcf_s = ocf_s.loc[cy] + capex_s.loc[cy]
+
+    debt_s = get_statement_row(bs, ["Total Debt"])
+    cash_s = get_statement_row(bs, ["Cash And Cash Equivalents"])
+
+    rev_cagr = None
+    if len(rev_s) >= 2 and rev_s.iloc[0] > 0:
+        rev_cagr = ((rev_s.iloc[-1] / rev_s.iloc[0]) ** (1.0 / (len(rev_s) - 1)) - 1.0) * 100.0
+
+    fcf_to_ni = None
+    if not fcf_s.empty and not ni_s.empty:
+        cy = fcf_s.index.intersection(ni_s.index)
+        if len(cy) > 0 and ni_s.loc[cy[-1]] > 0:
+            fcf_to_ni = float(fcf_s.loc[cy[-1]] / ni_s.loc[cy[-1]])
+
+    nd_ebitda = None
+    if not debt_s.empty and not ebitda_s.empty and ebitda_s.iloc[-1] > 0:
+        cash_last = float(cash_s.iloc[-1]) if not cash_s.empty else 0.0
+        nd_ebitda = float((float(debt_s.iloc[-1]) - cash_last) / float(ebitda_s.iloc[-1]))
+
+    mcap = info.get("marketCap")
+    base_fcf = float(fcf_s.iloc[-1]) if not fcf_s.empty else info.get("freeCashflow")
+    fcf_yield = (base_fcf / mcap) * 100.0 if (mcap and base_fcf and mcap > 0) else None
+    implied_g_10 = solve_implied_fcf_growth(mcap, base_fcf, 0.10, 0.025, years=10)
+    hist_fcf_cagr = None
+    if len(fcf_s) >= 2 and fcf_s.iloc[0] > 0 and fcf_s.iloc[-1] > 0:
+        hist_fcf_cagr = ((fcf_s.iloc[-1] / fcf_s.iloc[0]) ** (1.0 / (len(fcf_s) - 1)) - 1.0) * 100.0
+
+    return {
+        "rev_cagr": rev_cagr,
+        "fcf_to_ni": fcf_to_ni,
+        "nd_ebitda": nd_ebitda,
+        "fcf_yield": fcf_yield,
+        "implied_g_10": implied_g_10 * 100.0 if implied_g_10 is not None else None,
+        "hist_fcf_cagr": hist_fcf_cagr,
+    }
+
+
+def build_markdown_report(ticker, res, active_weights, final_score, verdict, sizing, poc_years, poc_mode, fin_kpi):
+    today_str = dt.date.today().strftime("%Y-%m-%d")
+    earn_str = (
+        f"{res['next_earn_date'].strftime('%d/%m/%Y')} (tra {res['days_to_earn']} giorni)"
+        if res["next_earn_date"] is not None else "Non disponibile"
+    )
+
+    lines = [
+        f"# Scheda Operativa — {res['name']} ({ticker})",
+        f"- **Data analisi:** {today_str}",
+        f"- **Settore:** {res['sector']}",
+        f"- **Prezzo:** {res['price']:.2f} {res['currency']}",
+        f"- **Score Finale:** **{final_score:.1f}/100** — {verdict}",
+        f"- **Position Sizing suggerito:** {sizing}",
+        f"- **Prossimi Utili:** {earn_str}",
+        "",
+        "## Dettaglio dei 6 Pilastri",
+        "| Pilastro | Score | Peso Effettivo | Dettaglio |",
+        "| :--- | :---: | :---: | :--- |",
+    ]
+    for k, v in res["pillars"].items():
+        sc_txt = f"{v['score']:.0f}/100" if v["score"] is not None else "N/A"
+        lines.append(f"| {k} | {sc_txt} | {active_weights[k]*100:.1f}% | {v['detail']} |")
+
+    lines.extend(["", f"## Volume Profile & Livelli POC ({poc_years}Y · {poc_mode})"])
+    vp = res["volume_profile"]
+    if vp is not None:
+        dist_p = (res["price"] - vp["poc_price"]) / vp["poc_price"] * 100.0
+        lines.append(f"- **POC Principale:** {vp['poc_price']:.2f} {res['currency']} ({dist_p:+.1f}%)")
+        if vp["hvn_prices"]:
+            for idx_h, hp in enumerate(vp["hvn_prices"], start=1):
+                dh = (res["price"] - hp) / hp * 100.0
+                lines.append(f"- **HVN Secondario #{idx_h}:** {hp:.2f} {res['currency']} ({dh:+.1f}%)")
+        else:
+            lines.append("- **HVN Secondari:** Nessun picco secondario rilevante separato dal POC.")
+    else:
+        lines.append("- Dati Volume Profile non disponibili.")
+
+    lines.extend([
+        "",
+        "## Bilanci & Reverse DCF (WACC 10% · g_term 2.5%)",
+        f"- **CAGR Ricavi Storico:** {f'{fin_kpi[\"rev_cagr\"]:+.1f}%' if fin_kpi['rev_cagr'] is not None else 'N/D'}",
+        f"- **FCF / Utile Netto:** {f'{fin_kpi[\"fcf_to_ni\"]:.2f}x' if fin_kpi['fcf_to_ni'] is not None else 'N/D'}",
+        f"- **Debito Netto / EBITDA:** {f'{fin_kpi[\"nd_ebitda\"]:.2f}x' if fin_kpi['nd_ebitda'] is not None else 'N/D'}",
+        f"- **FCF Yield Attuale:** {f'{fin_kpi[\"fcf_yield\"]:.2f}%' if fin_kpi['fcf_yield'] is not None else 'N/D'}",
+        f"- **Crescita FCF Implicita (10Y):** {f'{fin_kpi[\"implied_g_10\"]:.1f}% / anno' if fin_kpi['implied_g_10'] is not None else 'N/D'}",
+        f"- **CAGR FCF Storico:** {f'{fin_kpi[\"hist_fcf_cagr\"]:.1f}% / anno' if fin_kpi['hist_fcf_cagr'] is not None else 'N/D'}",
+        "",
+        "## Flag Diagnostici & Setup",
+    ])
+    if res["setup_signal"]:
+        lines.append(f"- {res['setup_signal']}")
+    if res["flags"]:
+        for fl in res["flags"]:
+            lines.append(f"- ⚠️ {fl}")
+    if not res["setup_signal"] and not res["flags"]:
+        lines.append("- Nessuna criticità rilevata.")
+
+    lines.extend([
+        "",
+        "## Note Personali & Verifica TradingView",
+        "- Conferma Fixed Range Volume Profile: ",
+        "- Pattern di rottura / congestione: ",
+        "- Tesi di ingresso e invalidazione: ",
+    ])
+    return "\n".join(lines)
 
 
 def portfolio_stats(rets_df, weights_arr, mar_annual=0.02):
@@ -646,6 +856,53 @@ with st.spinner(f"Scaricamento dati, bilanci e storico 10Y per {ticker_input}...
     single_data = fetch_single_ticker_data(ticker_input)
     port_prices = fetch_portfolio_prices(all_for_port) if port_list else pd.DataFrame()
 
+res = compute_scorecard(
+    ticker_input, port_list, single_data, port_prices,
+    poc_years=poc_years, use_dollar_vol=use_dollar_vol
+) if single_data else None
+
+# Calcolo score finale e pulsante Salva Scheda in sidebar
+final_score = None
+active_weights = STANDARD_WEIGHTS.copy()
+verdict, color, sizing = "", "#8B949E", ""
+
+if res is not None:
+    has_portfolio = res["corr_matrix"] is not None
+    active_raw = STANDARD_WEIGHTS.copy()
+    if not has_portfolio:
+        active_raw["Portfolio Fit"] = 0.0
+    total_w = sum(active_raw.values()) or 1.0
+    active_weights = {k: v / total_w for k, v in active_raw.items()}
+
+    final_score = sum(
+        res["pillars"][k]["score"] * active_weights[k]
+        for k in active_weights
+        if res["pillars"][k]["score"] is not None
+    )
+
+    if final_score >= 70:
+        verdict, color, sizing = "CANDIDATO FORTE", "#2EA043", "3.5% – 5.0% (Equal-weight 20-30 titoli)"
+    elif final_score >= 52:
+        verdict, color, sizing = "WATCHLIST / NEUTRO", "#D29922", "0% – 2.5% (Attendere trigger o prezzo migliore)"
+    else:
+        verdict, color, sizing = "SCARTATO", "#F85149", "0% (Non supera la soglia sistematica)"
+
+    fin_kpi_report = extract_financial_kpis(single_data)
+    md_report = build_markdown_report(
+        ticker_input, res, active_weights, final_score, verdict, sizing,
+        poc_years, poc_mode, fin_kpi_report
+    )
+    with st.sidebar:
+        st.divider()
+        st.subheader("Diario Operativo")
+        st.download_button(
+            label=f"💾 Salva Scheda {ticker_input} (.md)",
+            data=md_report,
+            file_name=f"scheda_{ticker_input}_{dt.date.today().strftime('%Y%m%d')}.md",
+            mime="text/markdown",
+            use_container_width=True
+        )
+
 tab_score, tab_poc, tab_fin, tab_port, tab_peer = st.tabs([
     "📊 Scorecard Titolo",
     "📉 Volume Profile & POC",
@@ -653,11 +910,6 @@ tab_score, tab_poc, tab_fin, tab_port, tab_peer = st.tabs([
     "⚖️ Impatto Portafoglio",
     "🔍 Screener Settoriale"
 ])
-
-res = compute_scorecard(
-    ticker_input, port_list, single_data, port_prices,
-    poc_years=poc_years, use_dollar_vol=use_dollar_vol
-) if single_data else None
 
 
 # ==========================================
@@ -672,29 +924,21 @@ with tab_score:
     elif res is None:
         st.error("Serie storica insufficiente (servono almeno 60 sedute di borsa).")
     else:
-        has_portfolio = res["corr_matrix"] is not None
-        active_raw = STANDARD_WEIGHTS.copy()
-        if not has_portfolio:
-            active_raw["Portfolio Fit"] = 0.0
-
-        total_w = sum(active_raw.values()) or 1.0
-        active_weights = {k: v / total_w for k, v in active_raw.items()}
-
-        final_score = sum(
-            res["pillars"][k]["score"] * active_weights[k]
-            for k in active_weights
-            if res["pillars"][k]["score"] is not None
-        )
-
-        if final_score >= 70:
-            verdict, color, sizing = "CANDIDATO FORTE", "#2EA043", "3.5% – 5.0% (Equal-weight 20-30 titoli)"
-        elif final_score >= 52:
-            verdict, color, sizing = "WATCHLIST / NEUTRO", "#D29922", "0% – 2.5% (Attendere trigger o prezzo migliore)"
-        else:
-            verdict, color, sizing = "SCARTATO", "#F85149", "0% (Non supera la soglia sistematica)"
+        # Alert Event Risk: Trimestrale imminente (<= 14 giorni)
+        if res["days_to_earn"] is not None and 0 <= res["days_to_earn"] <= 14:
+            st.error(
+                f"📅 **Event Risk — Trimestrale tra {res['days_to_earn']} giorni "
+                f"({res['next_earn_date'].strftime('%d/%m/%Y')}):** "
+                "rischio gap improvviso elevato sui livelli di supporto/resistenza."
+            )
 
         if res["setup_signal"]:
             st.success(res["setup_signal"])
+
+        earn_line = (
+            f"Prossimi utili: <b>{res['next_earn_date'].strftime('%d/%m/%Y')}</b> (tra {res['days_to_earn']} gg)"
+            if res["next_earn_date"] is not None else "Prossimi utili: <b>N/D</b>"
+        )
 
         c1, c2 = st.columns([1.2, 2.2], gap="large")
         with c1:
@@ -705,6 +949,7 @@ with tab_score:
                 <div class="verdict-badge" style="background-color:{color}22; color:{color}; border: 1px solid {color};">{verdict}</div>
                 <div class="muted" style="margin-top:0.9rem;">Prezzo attuale: <b>{res['price']:.2f} {res['currency']}</b></div>
                 <div class="muted" style="margin-top:0.3rem;">Position Sizing suggerito: <b>{sizing}</b></div>
+                <div class="muted" style="margin-top:0.3rem;">{earn_line}</div>
             </div>
             """, unsafe_allow_html=True)
 
@@ -821,25 +1066,25 @@ with tab_score:
 
 
 # ==========================================
-# TAB 2: VOLUME PROFILE & POC (CON GUIDA)
+# TAB 2: VOLUME PROFILE, POC & HVN SECONDARI
 # ==========================================
 with tab_poc:
     if single_data is None or res is None:
         st.warning("Seleziona un ticker valido nella sidebar.")
     else:
-        st.subheader(f"Volume Profile Weekly ({poc_years} Anni) & POC — {ticker_input}")
+        st.subheader(f"Volume Profile Weekly ({poc_years} Anni) · POC & Nodi Secondari — {ticker_input}")
 
-        with st.expander("ℹ️ Cos'è il POC e perché il punteggio funziona così?"):
+        with st.expander("ℹ️ Cos'è il POC, cosa sono gli HVN e perché il punteggio funziona così?"):
             st.markdown("""
-            **Cos'è il POC (Point of Control):** è il livello di prezzo su cui si è concentrata la massa più alta di scambi nella finestra scelta. Funziona spesso da supporto o resistenza perché lì molti investitori hanno aperto le proprie posizioni.
+            **POC (Point of Control):** è il livello di prezzo su cui si è concentrata la massa più alta di scambi nella finestra scelta. Funziona spesso da supporto o resistenza perché lì molti investitori hanno aperto le proprie posizioni.
 
-            **Come leggere il punteggio (curva asimmetrica):** il voto non premia chi è salito di più, ma chi ha un buon equilibrio tra protezione e spazio di salita.
+            **HVN (High Volume Nodes — linee punteggiate gialle):** sono fino a 2 picchi secondari di volume ben separati dal POC principale. Servono a individuare il pavimento successivo se il POC cede, oppure il primo vero ostacolo sopra il prezzo durante un rimbalzo.
+
+            **Come leggere il punteggio POC (curva asimmetrica):**
             * **Appena sopra (`0%` a `+15%`) → Score 85–100:** zona ideale. Il muro di volumi sta subito sotto il prezzo e fa da pavimento vicino in caso di discesa.
-            * **Molto sopra (`oltre +20%`) → Score 50–65:** il titolo si è allontanato molto dal suo supporto principale. Se storna, c'è un vuoto di volumi sotto il prezzo.
-            * **Poco sotto (`-15%` a `-1%`) → Score 12–25:** zona peggiore. Il muro di volumi sta subito sopra la testa e frena i rimbalzi, perché molti investitori in perdita vendono appena tornano in pari.
-            * **Molto sotto (`oltre -25%`) → Score 40–50:** il prezzo è lontano dalla resistenza, quindi ha spazio per risalire prima di sbatterci contro. Punteggio neutro.
-
-            **Ipotesi di calcolo:** il profilo usa candele settimanali divise in 50 fasce di prezzo. La modalità *Dollar Volume* pesa i soldi reali scambiati (più precisa su finestre lunghe); *Volume puro* conta le azioni scambiate come su TradingView.
+            * **Molto sopra (`oltre +20%`) → Score 50–65:** il titolo si è allontanato molto dal suo supporto principale. Sotto il prezzo si apre uno spazio vuoto.
+            * **Poco sotto (`-15%` a `-1%`) → Score 12–25:** zona peggiore. Il muro di volumi sta subito sopra la testa e frena i rimbalzi.
+            * **Molto sotto (`oltre -25%`) → Score 40–50:** il prezzo è lontano dalla resistenza, quindi ha spazio libero per risalire prima di sbatterci contro (effetto neutro).
             """)
 
         vp = res["volume_profile"]
@@ -853,7 +1098,7 @@ with tab_poc:
             dd_win = (cur_p / vp["high_window"] - 1.0) * 100.0
 
             k1, k2, k3, k4 = st.columns(4)
-            k1.metric("Prezzo POC", f"{vp['poc_price']:.2f} {res['currency']}")
+            k1.metric("POC Principale", f"{vp['poc_price']:.2f} {res['currency']}")
             k2.metric(
                 "Distanza dal POC",
                 f"{dist_poc:+.1f}%",
@@ -862,6 +1107,15 @@ with tab_poc:
             )
             k3.metric("Score POC", f"{poc_sc:.0f}/100")
             k4.metric(f"Drawdown da Max {poc_years}Y", f"{dd_win:.1f}%")
+
+            # Riga dedicata ai nodi secondari HVN
+            if vp["hvn_prices"]:
+                hvn_parts = []
+                for idx_h, hp in enumerate(vp["hvn_prices"], start=1):
+                    dh = (cur_p - hp) / hp * 100.0
+                    pos = "sotto" if dh >= 0 else "sopra"
+                    hvn_parts.append(f"**HVN #{idx_h}:** {hp:.2f} {res['currency']} ({dh:+.1f}%, nodo {pos} il prezzo)")
+                st.caption("Nodi secondari rilevati → " + "  ·  ".join(hvn_parts))
 
             # Lettura immediata della posizione attuale
             if 0.0 <= dist_poc <= 15.0:
@@ -879,10 +1133,16 @@ with tab_poc:
             )
 
             fig_vp = go.Figure()
-            bar_colors = [
-                "#F0883E" if abs(c - vp["poc_price"]) < 1e-6 else "rgba(88, 166, 255, 0.38)"
-                for c in vp["centers"]
-            ]
+            hvn_set = set(vp["hvn_idxs"])
+            bar_colors = []
+            for i in range(len(vp["centers"])):
+                if i == vp["poc_idx"]:
+                    bar_colors.append("#F0883E")
+                elif i in hvn_set:
+                    bar_colors.append("#D29922")
+                else:
+                    bar_colors.append("rgba(88, 166, 255, 0.35)")
+
             fig_vp.add_trace(go.Bar(
                 x=vp["volumes"],
                 y=vp["centers"],
@@ -900,15 +1160,28 @@ with tab_poc:
                 name="Chiusura Weekly",
                 line=dict(color="#E6EDF3", width=2.2)
             ))
+            # Linea POC principale
             fig_vp.add_hline(
                 y=vp["poc_price"],
                 line_dash="dash",
                 line_color="#F0883E",
-                line_width=2,
+                line_width=2.2,
                 annotation_text=f"POC {vp['poc_price']:.2f}",
                 annotation_position="bottom left",
                 annotation_font_color="#F0883E"
             )
+            # Linee HVN secondari
+            for idx_h, hp in enumerate(vp["hvn_prices"], start=1):
+                fig_vp.add_hline(
+                    y=hp,
+                    line_dash="dot",
+                    line_color="#D29922",
+                    line_width=1.4,
+                    annotation_text=f"HVN #{idx_h}: {hp:.2f}",
+                    annotation_position="top left",
+                    annotation_font_color="#D29922"
+                )
+
             max_v = float(vp["volumes"].max())
             fig_vp.update_layout(
                 template="plotly_dark",
@@ -1105,7 +1378,6 @@ with tab_fin:
                 fcf_yield = (base_fcf / mcap) * 100.0
                 st.metric("FCF Yield Attuale", f"{fcf_yield:.2f}%")
 
-            # Lettura rapida del Reverse DCF
             imp_pct = implied_g * 100.0
             if hist_fcf_cagr is not None:
                 if imp_pct <= hist_fcf_cagr - 3.0 and imp_pct <= 18.0:
