@@ -202,7 +202,6 @@ def extract_next_earnings_date(cal, ed):
         except Exception:
             pass
 
-    # 1. Da ticker.calendar
     if isinstance(cal, dict):
         ed_val = cal.get("Earnings Date")
         if isinstance(ed_val, (list, tuple, pd.Series, np.ndarray)):
@@ -218,7 +217,6 @@ def extract_next_earnings_date(cal, ed):
             for item in cal["Earnings Date"].values.flatten():
                 add_candidate(item)
 
-    # 2. Da ticker.earnings_dates
     if isinstance(ed, pd.DataFrame) and not ed.empty:
         for idx_val in ed.index:
             add_candidate(idx_val)
@@ -648,7 +646,7 @@ def solve_implied_fcf_growth(market_cap, base_fcf, wacc, term_g, years=10):
 
 
 def extract_financial_kpis(single_data):
-    """Estrae i KPI sintetici di bilancio e Reverse DCF (WACC 10%, g_term 2.5%) per tab e report."""
+    """Estrae i KPI sintetici di bilancio e Reverse DCF (WACC 10%, g_term 2.5%) per il report."""
     inc = single_data["financials"]
     cf = single_data["cashflow"]
     bs = single_data["balance_sheet"]
@@ -739,15 +737,22 @@ def build_markdown_report(ticker, res, active_weights, final_score, verdict, siz
     else:
         lines.append("- Dati Volume Profile non disponibili.")
 
+    rev_cagr_txt = f"{fin_kpi['rev_cagr']:+.1f}%" if fin_kpi["rev_cagr"] is not None else "N/D"
+    fcf_ni_txt = f"{fin_kpi['fcf_to_ni']:.2f}x" if fin_kpi["fcf_to_ni"] is not None else "N/D"
+    nd_ebitda_txt = f"{fin_kpi['nd_ebitda']:.2f}x" if fin_kpi["nd_ebitda"] is not None else "N/D"
+    fcf_yield_txt = f"{fin_kpi['fcf_yield']:.2f}%" if fin_kpi["fcf_yield"] is not None else "N/D"
+    implied_g_txt = f"{fin_kpi['implied_g_10']:.1f}% / anno" if fin_kpi["implied_g_10"] is not None else "N/D"
+    hist_fcf_txt = f"{fin_kpi['hist_fcf_cagr']:.1f}% / anno" if fin_kpi["hist_fcf_cagr"] is not None else "N/D"
+
     lines.extend([
         "",
         "## Bilanci & Reverse DCF (WACC 10% · g_term 2.5%)",
-        f"- **CAGR Ricavi Storico:** {f'{fin_kpi[\"rev_cagr\"]:+.1f}%' if fin_kpi['rev_cagr'] is not None else 'N/D'}",
-        f"- **FCF / Utile Netto:** {f'{fin_kpi[\"fcf_to_ni\"]:.2f}x' if fin_kpi['fcf_to_ni'] is not None else 'N/D'}",
-        f"- **Debito Netto / EBITDA:** {f'{fin_kpi[\"nd_ebitda\"]:.2f}x' if fin_kpi['nd_ebitda'] is not None else 'N/D'}",
-        f"- **FCF Yield Attuale:** {f'{fin_kpi[\"fcf_yield\"]:.2f}%' if fin_kpi['fcf_yield'] is not None else 'N/D'}",
-        f"- **Crescita FCF Implicita (10Y):** {f'{fin_kpi[\"implied_g_10\"]:.1f}% / anno' if fin_kpi['implied_g_10'] is not None else 'N/D'}",
-        f"- **CAGR FCF Storico:** {f'{fin_kpi[\"hist_fcf_cagr\"]:.1f}% / anno' if fin_kpi['hist_fcf_cagr'] is not None else 'N/D'}",
+        f"- **CAGR Ricavi Storico:** {rev_cagr_txt}",
+        f"- **FCF / Utile Netto:** {fcf_ni_txt}",
+        f"- **Debito Netto / EBITDA:** {nd_ebitda_txt}",
+        f"- **FCF Yield Attuale:** {fcf_yield_txt}",
+        f"- **Crescita FCF Implicita (10Y):** {implied_g_txt}",
+        f"- **CAGR FCF Storico:** {hist_fcf_txt}",
         "",
         "## Flag Diagnostici & Setup",
     ])
@@ -1108,7 +1113,6 @@ with tab_poc:
             k3.metric("Score POC", f"{poc_sc:.0f}/100")
             k4.metric(f"Drawdown da Max {poc_years}Y", f"{dd_win:.1f}%")
 
-            # Riga dedicata ai nodi secondari HVN
             if vp["hvn_prices"]:
                 hvn_parts = []
                 for idx_h, hp in enumerate(vp["hvn_prices"], start=1):
@@ -1117,7 +1121,6 @@ with tab_poc:
                     hvn_parts.append(f"**HVN #{idx_h}:** {hp:.2f} {res['currency']} ({dh:+.1f}%, nodo {pos} il prezzo)")
                 st.caption("Nodi secondari rilevati → " + "  ·  ".join(hvn_parts))
 
-            # Lettura immediata della posizione attuale
             if 0.0 <= dist_poc <= 15.0:
                 st.success(f"**Lettura rapida:** {ticker_input} si trova appena sopra il POC ({dist_poc:+.1f}%). Il supporto principale di volumi è vicino e protegge la discesa.")
             elif dist_poc > 15.0:
@@ -1160,7 +1163,6 @@ with tab_poc:
                 name="Chiusura Weekly",
                 line=dict(color="#E6EDF3", width=2.2)
             ))
-            # Linea POC principale
             fig_vp.add_hline(
                 y=vp["poc_price"],
                 line_dash="dash",
@@ -1170,7 +1172,6 @@ with tab_poc:
                 annotation_position="bottom left",
                 annotation_font_color="#F0883E"
             )
-            # Linee HVN secondari
             for idx_h, hp in enumerate(vp["hvn_prices"], start=1):
                 fig_vp.add_hline(
                     y=hp,
