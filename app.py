@@ -206,20 +206,17 @@ def safe_fast_info_get(fi, key_camel, key_snake, default=None):
 def _fetch_single_cached(ticker_symbol):
     t = yf.Ticker(ticker_symbol)
 
-    # Serie giornaliera 3Y (per Downside Risk e Drawdown)
     hist_d = t.history(period="3y", interval="1d", auto_adjust=True)
     if hist_d is None or hist_d.empty or "Close" not in hist_d.columns:
         raise ValueError(f"Nessuna serie storica trovata per {ticker_symbol}")
     prices = normalize_tz_index(hist_d[["Close"]].rename(columns={"Close": ticker_symbol}).dropna())
     last_close = float(prices[ticker_symbol].iloc[-1])
 
-    # Serie settimanale fino a 10Y (tagliata poi dinamicamente dalla finestra POC)
     try:
         hist_wk = normalize_tz_index(t.history(period="10y", interval="1wk", auto_adjust=True))
     except Exception:
         hist_wk = pd.DataFrame()
 
-    # Info fondamentali con fallback
     info = {}
     info_limited = False
     try:
@@ -452,7 +449,7 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
     if down_vol_pct > 30.0:
         flags.append(f"Volatilità negativa elevata ({down_vol_pct:.1f}% annua): calibrare con attenzione la size.")
 
-    # 5. Struttura Volumi & POC (finestra dinamica `poc_years`)
+    # 5. Struttura Volumi & POC
     vp = compute_volume_profile(single_data.get("hist_wk"), lookback_years=poc_years, n_bins=POC_BINS, use_dollar_volume=use_dollar_vol)
     if vp is not None:
         poc_price = vp["poc_price"]
@@ -824,13 +821,27 @@ with tab_score:
 
 
 # ==========================================
-# TAB 2: VOLUME PROFILE & POC (PULITA, SENZA VALUE AREA)
+# TAB 2: VOLUME PROFILE & POC (CON GUIDA)
 # ==========================================
 with tab_poc:
     if single_data is None or res is None:
         st.warning("Seleziona un ticker valido nella sidebar.")
     else:
         st.subheader(f"Volume Profile Weekly ({poc_years} Anni) & POC — {ticker_input}")
+
+        with st.expander("ℹ️ Cos'è il POC e perché il punteggio funziona così?"):
+            st.markdown("""
+            **Cos'è il POC (Point of Control):** è il livello di prezzo su cui si è concentrata la massa più alta di scambi nella finestra scelta. Funziona spesso da supporto o resistenza perché lì molti investitori hanno aperto le proprie posizioni.
+
+            **Come leggere il punteggio (curva asimmetrica):** il voto non premia chi è salito di più, ma chi ha un buon equilibrio tra protezione e spazio di salita.
+            * **Appena sopra (`0%` a `+15%`) → Score 85–100:** zona ideale. Il muro di volumi sta subito sotto il prezzo e fa da pavimento vicino in caso di discesa.
+            * **Molto sopra (`oltre +20%`) → Score 50–65:** il titolo si è allontanato molto dal suo supporto principale. Se storna, c'è un vuoto di volumi sotto il prezzo.
+            * **Poco sotto (`-15%` a `-1%`) → Score 12–25:** zona peggiore. Il muro di volumi sta subito sopra la testa e frena i rimbalzi, perché molti investitori in perdita vendono appena tornano in pari.
+            * **Molto sotto (`oltre -25%`) → Score 40–50:** il prezzo è lontano dalla resistenza, quindi ha spazio per risalire prima di sbatterci contro. Punteggio neutro.
+
+            **Ipotesi di calcolo:** il profilo usa candele settimanali divise in 50 fasce di prezzo. La modalità *Dollar Volume* pesa i soldi reali scambiati (più precisa su finestre lunghe); *Volume puro* conta le azioni scambiate come su TradingView.
+            """)
+
         vp = res["volume_profile"]
 
         if vp is None:
@@ -852,12 +863,21 @@ with tab_poc:
             k3.metric("Score POC", f"{poc_sc:.0f}/100")
             k4.metric(f"Drawdown da Max {poc_years}Y", f"{dd_win:.1f}%")
 
+            # Lettura immediata della posizione attuale
+            if 0.0 <= dist_poc <= 15.0:
+                st.success(f"**Lettura rapida:** {ticker_input} si trova appena sopra il POC ({dist_poc:+.1f}%). Il supporto principale di volumi è vicino e protegge la discesa.")
+            elif dist_poc > 15.0:
+                st.info(f"**Lettura rapida:** {ticker_input} quota distante sopra il POC ({dist_poc:+.1f}%). In caso di correzione il supporto principale resta lontano in basso.")
+            elif -15.0 <= dist_poc < 0.0:
+                st.error(f"**Lettura rapida:** {ticker_input} è schiacciato subito sotto il POC ({dist_poc:+.1f}%). La concentrazione di volumi fa da tappo immediato sopra il prezzo.")
+            else:
+                st.warning(f"**Lettura rapida:** {ticker_input} quota molto sotto il POC ({dist_poc:+.1f}%). Lo spazio di rimbalzo prima della resistenza principale è ampio (effetto neutro).")
+
             st.caption(
                 f"Modalità: **{poc_mode}** · {POC_BINS} fasce di prezzo · "
                 f"Intervallo: **{vp['start_date'].strftime('%Y-%m-%d')}** → **{vp['end_date'].strftime('%Y-%m-%d')}**"
             )
 
-            # Grafico pulito: solo Prezzo Weekly, barre Volume Profile e linea POC
             fig_vp = go.Figure()
             bar_colors = [
                 "#F0883E" if abs(c - vp["poc_price"]) < 1e-6 else "rgba(88, 166, 255, 0.38)"
@@ -909,7 +929,6 @@ with tab_poc:
             )
             st.plotly_chart(fig_vp, use_container_width=True)
 
-            # Curva di scoring asimmetrica
             st.subheader("Posizione del titolo sulla Curva di Scoring POC")
             xs = np.linspace(-40, 45, 250)
             ys = [score_poc_distance(x) for x in xs]
@@ -942,7 +961,7 @@ with tab_poc:
 
 
 # ==========================================
-# TAB 3: RADIOGRAFIA BILANCI & REVERSE DCF
+# TAB 3: RADIOGRAFIA BILANCI & REVERSE DCF (CON GUIDE)
 # ==========================================
 with tab_fin:
     if single_data is None:
@@ -970,6 +989,15 @@ with tab_fin:
         cash_s = get_statement_row(bs, ["Cash And Cash Equivalents"])
 
         st.subheader(f"Radiografia Bilanci Annuali — {ticker_input}")
+
+        with st.expander("ℹ️ Come leggere i dati di bilancio (senza gergo contabile)"):
+            st.markdown("""
+            * **Ricavi vs Free Cash Flow (FCF):** i ricavi sono il fatturato totale. Il **Free Cash Flow** è il denaro reale rimasto in cassa a fine anno dopo aver pagato tutte le spese e gli investimenti: è la vera benzina dell'azienda.
+            * **Margine Operativo (%):** quanto resta su ogni 100 € venduti dopo i costi operativi (prima di tasse e interessi). Un margine alto e stabile indica un business con vantaggio competitivo.
+            * **FCF / Utile Netto (Qualità degli utili):** verifica se l'utile dichiarato sul bilancio entra davvero in banca. Intorno o sopra **1.0x (100%)** i profitti sono solidi; stabilmente sotto **0.8x** indica utili in parte "di carta".
+            * **Debito Netto / EBITDA:** dice quanti anni di profitti operativi servono per azzerare il debito (al netto della cassa già disponibile). Sotto **2.0x** è sano; un numero **negativo** significa che l'azienda ha più cassa che debiti.
+            """)
+
         if rev_s.empty and fcf_s.empty:
             st.warning("Yahoo Finance non espone i prospetti storici completi per questo titolo.")
         else:
@@ -1014,7 +1042,7 @@ with tab_fin:
             with k1:
                 if len(rev_s) >= 2 and rev_s.iloc[0] > 0:
                     rev_cagr = ((rev_s.iloc[-1] / rev_s.iloc[0]) ** (1.0 / (len(rev_s) - 1)) - 1.0) * 100.0
-                    st.metric(f"CAGR Ricavi ({len(rev_s)-1}Y)", f"{rev_cagr:+.1f}%")
+                    st.metric(f"CAGR Ricavi ({len(rev_s)-1}Y)", f"{rev_cagr:+.1f}%", help="Tasso di crescita medio annuo composto dei ricavi negli ultimi esercizi.")
                 else:
                     st.metric("CAGR Ricavi", "N/D")
             with k2:
@@ -1022,7 +1050,7 @@ with tab_fin:
                     cy = fcf_s.index.intersection(ni_s.index)
                     if len(cy) > 0 and ni_s.loc[cy[-1]] > 0:
                         ratio_cash = fcf_s.loc[cy[-1]] / ni_s.loc[cy[-1]]
-                        st.metric("FCF / Utile Netto (Ultimo Anno)", f"{ratio_cash:.2f}x", help="Valori stabilmente sotto 0.8x indicano utili contabili con poca cassa reale.")
+                        st.metric("FCF / Utile Netto (Ultimo Anno)", f"{ratio_cash:.2f}x", help="Intorno o sopra 1.0x i profitti entrano in cassa; sotto 0.8x sono in parte contabili.")
                     else:
                         st.metric("FCF / Utile Netto", "N/D")
                 else:
@@ -1032,13 +1060,24 @@ with tab_fin:
                     cash_last = float(cash_s.iloc[-1]) if not cash_s.empty else 0.0
                     net_debt = float(debt_s.iloc[-1]) - cash_last
                     nd_ebitda = net_debt / float(ebitda_s.iloc[-1])
-                    st.metric("Debito Netto / EBITDA", f"{nd_ebitda:.2f}x", help="Valori negativi indicano cassa netta superiore al debito.")
+                    st.metric("Debito Netto / EBITDA", f"{nd_ebitda:.2f}x", help="Anni di profitto operativo per azzerare il debito. Negativo = cassa netta.")
                 else:
                     st.metric("Debito Netto / EBITDA", "N/D")
 
         st.divider()
         st.subheader("Reverse DCF: Quanta crescita è già scontata nel prezzo?")
-        st.caption("Calcola il tasso di crescita annuo del Free Cash Flow necessario nei prossimi 10 anni per giustificare la capitalizzazione di mercato attuale.")
+
+        with st.expander("ℹ️ Cos'è il Reverse DCF e quali ipotesi usa?"):
+            st.markdown("""
+            **L'idea in due righe:** invece di provare a indovinare il prezzo "giusto" dell'azione, il calcolo parte dal prezzo di borsa di oggi e risponde a una domanda concreta: **di quanto deve crescere ogni anno la cassa dell'azienda nei prossimi 10 anni per giustificare il prezzo attuale?**
+
+            **Le tre ipotesi del modello:**
+            * **WACC (Rendimento richiesto):** il rendimento annuo minimo che pretendi per comprare il titolo (10% di default). Più alzi l'asticella, più crescita servirà all'azienda per soddisfarti.
+            * **Crescita terminale perpetua:** dal decimo anno in poi si assume che l'azienda maturi e cresca al ritmo dell'inflazione di lungo periodo (2.5% di default).
+            * **Base di partenza:** proietta l'ultimo Free Cash Flow annuale. Se l'ultimo anno ha avuto investimenti eccezionali o una cassa insolitamente bassa, il dato va preso con cautela.
+
+            **Come leggerlo:** confronta la **Crescita FCF Implicita (10Y)** con il **CAGR FCF Storico**. Se il mercato richiede una crescita molto più bassa di quella storica, il prezzo lascia margine di sicurezza; se richiede una crescita molto più alta, il titolo sconta aspettative aggressive. Il **FCF Yield** indica infine quanta cassa attuale incassi rispetto al prezzo pagato (5% = paghi l'azienda 20 volte la sua cassa annua).
+            """)
 
         r1, r2 = st.columns(2)
         with r1:
@@ -1065,6 +1104,23 @@ with tab_fin:
             with m3:
                 fcf_yield = (base_fcf / mcap) * 100.0
                 st.metric("FCF Yield Attuale", f"{fcf_yield:.2f}%")
+
+            # Lettura rapida del Reverse DCF
+            imp_pct = implied_g * 100.0
+            if hist_fcf_cagr is not None:
+                if imp_pct <= hist_fcf_cagr - 3.0 and imp_pct <= 18.0:
+                    st.success(f"**Lettura rapida:** per ottenere il {wacc_in*100:.1f}% annuo serve una crescita della cassa del **{imp_pct:.1f}%**, inferiore al passo storico ({hist_fcf_cagr:.1f}%). Aspettative ragionevoli.")
+                elif imp_pct <= hist_fcf_cagr + 4.0 and imp_pct <= 22.0:
+                    st.info(f"**Lettura rapida:** il prezzo sconta una crescita del **{imp_pct:.1f}%** annuo, sostanzialmente in linea con la storia recente ({hist_fcf_cagr:.1f}%). Valutazione equilibrata.")
+                else:
+                    st.warning(f"**Lettura rapida:** il mercato sta prezzando una crescita del **{imp_pct:.1f}%** annuo per 10 anni (storico: {hist_fcf_cagr:.1f}%). Aspettative esigenti: margine di errore ridotto.")
+            else:
+                if imp_pct <= 10.0:
+                    st.success(f"**Lettura rapida:** il prezzo sconta una crescita moderata (**{imp_pct:.1f}%** annuo) per generare un rendimento del {wacc_in*100:.1f}%.")
+                elif imp_pct <= 20.0:
+                    st.info(f"**Lettura rapida:** il prezzo sconta una crescita sostenuta (**{imp_pct:.1f}%** annuo) nei prossimi 10 anni.")
+                else:
+                    st.warning(f"**Lettura rapida:** il prezzo sconta una crescita molto aggressiva (**{imp_pct:.1f}%** annuo per 10 anni).")
 
             sens_rows = []
             for w_test in [0.08, 0.09, 0.10, 0.11, 0.12]:
