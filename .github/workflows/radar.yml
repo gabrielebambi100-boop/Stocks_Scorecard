@@ -24,7 +24,7 @@ jobs:
       - name: Installa dipendenze
         run: |
           pip install --upgrade pip
-          pip install yfinance>=0.2.54 pandas numpy requests
+          pip install yfinance>=0.2.54 pandas numpy requests lxml
 
       - name: Esegui scansione a 2 stadi
         run: python update_radar.py
