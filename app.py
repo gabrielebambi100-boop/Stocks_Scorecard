@@ -20,7 +20,7 @@ st.set_page_config(
 STANDARD_WEIGHTS = {
     "Valutazione": 0.15,
     "Qualità Cassa": 0.20,
-    "Crescita & Stime": 0.15,
+    "Crescita & Sorprese": 0.15,
     "Rischio (Downside)": 0.15,
     "Struttura POC": 0.20,
     "Portfolio Fit": 0.15,
@@ -79,6 +79,74 @@ st.markdown("""
     .muted { color: #8B949E; font-size: 0.85rem; }
 </style>
 """, unsafe_allow_html=True)
+
+
+# ==========================================
+# GESTIONE VALUTE & CAMBI (ANTI-MISMATCH ADR / GBp)
+# ==========================================
+def _normalize_subunit(cur):
+    """Converte sub-unità (GBp/GBX, ILA, ZAc) nella valuta principale e ritorna (valuta_base, moltiplicatore_verso_base)."""
+    if not cur:
+        return "", 1.0
+    c = str(cur).strip()
+    if c in ("GBp", "GBX"):
+        return "GBP", 0.01
+    if c == "ILA":
+        return "ILS", 0.01
+    if c == "ZAc":
+        return "ZAR", 0.01
+    return c.upper(), 1.0
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _fetch_fx_pair(base_from, base_to):
+    if base_from == base_to:
+        return 1.0
+    try:
+        h = yf.Ticker(f"{base_from}{base_to}=X").history(period="5d")
+        if h is not None and not h.empty and "Close" in h.columns:
+            val = float(h["Close"].dropna().iloc[-1])
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    try:
+        h_inv = yf.Ticker(f"{base_to}{base_from}=X").history(period="5d")
+        if h_inv is not None and not h_inv.empty and "Close" in h_inv.columns:
+            val = float(h_inv["Close"].dropna().iloc[-1])
+            if val > 0:
+                return 1.0 / val
+    except Exception:
+        pass
+    return None
+
+
+def get_fx_multiplier(from_cur, to_cur):
+    """
+    Restituisce il moltiplicatore per convertire un importo da `from_cur` (es. financialCurrency)
+    a `to_cur` (es. currency di quotazione). Ritorna None se il cambio non è disponibile.
+    """
+    if not from_cur or not to_cur:
+        return 1.0
+    if from_cur == to_cur:
+        return 1.0
+
+    b_from, mult_from = _normalize_subunit(from_cur)
+    b_to, mult_to = _normalize_subunit(to_cur)
+    pair_rate = _fetch_fx_pair(b_from, b_to)
+    if pair_rate is None:
+        return None
+    # Da from_cur -> b_from (* mult_from) -> b_to (* pair_rate) -> to_cur (/ mult_to)
+    return float(mult_from * pair_rate / mult_to)
+
+
+def get_currency_context(info):
+    """Restituisce (px_cur, fin_cur, fx_fin_to_px, has_mismatch)."""
+    px_cur = info.get("currency") or ""
+    fin_cur = info.get("financialCurrency") or px_cur
+    has_mismatch = bool(fin_cur and px_cur and fin_cur != px_cur)
+    fx_rate = get_fx_multiplier(fin_cur, px_cur) if has_mismatch else 1.0
+    return px_cur, fin_cur, fx_rate, has_mismatch
 
 
 # ==========================================
@@ -308,7 +376,6 @@ def _fetch_single_cached(ticker_symbol):
     prices = normalize_tz_index(hist_d[["Close"]].rename(columns={"Close": ticker_symbol}).dropna())
     last_close = float(prices[ticker_symbol].iloc[-1])
 
-    # Tutto lo storico settimanale disponibile (supporta finestre fino a 20Y e Max)
     try:
         hist_wk = normalize_tz_index(t.history(period="max", interval="1wk", auto_adjust=True))
     except Exception:
@@ -405,6 +472,10 @@ def fetch_portfolio_prices(tickers_tuple):
 # CALCOLO METRICHE E SCORECARD
 # ==========================================
 def compute_croci(info, cf, bs):
+    """
+    Usa una definizione unica di Invested Capital (Total Debt + Equity - Cash)
+    per rendere confrontabili tutti i titoli non finanziari.
+    """
     sector = info.get("sector", "")
     if sector == "Financial Services":
         roe = info.get("returnOnEquity")
@@ -422,26 +493,37 @@ def compute_croci(info, cf, bs):
         else:
             fcf = info.get("freeCashflow")
 
-    ic_s = get_statement_row(bs, ["Invested Capital"])
-    if not ic_s.empty:
-        ic = float(ic_s.iloc[-1])
-    else:
-        debt_s = get_statement_row(bs, ["Total Debt"])
-        eq_s = get_statement_row(bs, ["Stockholders Equity", "Common Stock Equity"])
-        cash_s = get_statement_row(bs, ["Cash And Cash Equivalents"])
+    debt_s = get_statement_row(bs, ["Total Debt"])
+    eq_s = get_statement_row(bs, ["Stockholders Equity", "Common Stock Equity"])
+    cash_s = get_statement_row(bs, ["Cash And Cash Equivalents"])
+
+    ic = None
+    ic_src = "Debt+Eq-Cash"
+    if not eq_s.empty:
         debt = float(debt_s.iloc[-1]) if not debt_s.empty else 0.0
-        eq = float(eq_s.iloc[-1]) if not eq_s.empty else 0.0
+        eq = float(eq_s.iloc[-1])
         cash = float(cash_s.iloc[-1]) if not cash_s.empty else 0.0
-        ic = (debt + eq - cash) if (debt + eq - cash) > 0 else None
+        if (debt + eq - cash) > 0:
+            ic = debt + eq - cash
+
+    if ic is None:
+        ic_s = get_statement_row(bs, ["Invested Capital"])
+        if not ic_s.empty and float(ic_s.iloc[-1]) > 0:
+            ic = float(ic_s.iloc[-1])
+            ic_src = "IC Yahoo"
 
     if fcf is not None and ic is not None and ic > 0:
-        return (fcf / ic) * 100.0, "CROCI (FCF / Invested Capital)"
+        return (fcf / ic) * 100.0, f"CROCI ({ic_src})"
 
     roe = info.get("returnOnEquity")
     return (roe * 100.0 if roe is not None else None), "ROE (Fallback)"
 
 
-def get_clean_pe(info, inc, price, info_limited=False):
+def get_clean_pe(info, inc, price, fx_fin_to_px, has_mismatch, info_limited=False):
+    """
+    Restituisce (pe_usato, stringa_dettaglio, flag_anomalia, pe_status).
+    pe_status in {'ok', 'negative', 'missing'} per distinguere utili negativi da dati mancanti.
+    """
     if not info_limited:
         f_pe = info.get("forwardPE")
         t_pe = info.get("trailingPE")
@@ -449,27 +531,47 @@ def get_clean_pe(info, inc, price, info_limited=False):
             ratio = f_pe / t_pe
             if ratio < 0.40 or ratio > 2.50:
                 msg = f"Anomalia Yahoo Finance: Forward P/E ({f_pe:.1f}x) diverge troppo dal Trailing P/E ({t_pe:.1f}x). Applicato il Trailing P/E."
-                return t_pe, f"Trailing {t_pe:.1f}x (Fwd {f_pe:.1f}x scartato)", msg
-            return f_pe, f"Fwd {f_pe:.1f}x | Trail {t_pe:.1f}x", None
+                return t_pe, f"Trailing {t_pe:.1f}x (Fwd {f_pe:.1f}x scartato)", msg, "ok"
+            return f_pe, f"Fwd {f_pe:.1f}x | Trail {t_pe:.1f}x", None, "ok"
         if f_pe is not None and f_pe > 0:
-            return f_pe, f"Fwd {f_pe:.1f}x", None
+            return f_pe, f"Fwd {f_pe:.1f}x", None, "ok"
         if t_pe is not None and t_pe > 0:
-            return t_pe, f"Trailing {t_pe:.1f}x", None
+            return t_pe, f"Trailing {t_pe:.1f}x", None, "ok"
 
+    # Verifica utili negativi dal conto economico (indipendente dalla valuta)
     eps_s = get_statement_row(inc, ["Diluted EPS", "Basic EPS"])
-    if not eps_s.empty and eps_s.iloc[-1] > 0 and price is not None and price > 0:
-        calc_pe = float(price / eps_s.iloc[-1])
-        return calc_pe, f"Trailing {calc_pe:.1f}x (da Bilancio)", None
+    ni_s = get_statement_row(inc, ["Net Income", "Net Income Common Stockholders"])
+
+    if (not eps_s.empty and float(eps_s.iloc[-1]) <= 0) or (not ni_s.empty and float(ni_s.iloc[-1]) <= 0):
+        return None, "Utili negativi", "Utili negativi: penalizzazione applicata sul pilastro Valutazione.", "negative"
+
+    # Fallback da bilancio con conversione valutaria esplicita
+    if has_mismatch and fx_fin_to_px is None:
+        return None, "N/D (Mismatch valute)", "Valuta bilanci diversa da valuta prezzo e cambio non disponibile.", "missing"
+
+    if not eps_s.empty and float(eps_s.iloc[-1]) > 0 and price is not None and price > 0:
+        eps_conv = float(eps_s.iloc[-1]) * fx_fin_to_px
+        if eps_conv > 0:
+            calc_pe = float(price / eps_conv)
+            note = "da Bilancio FX" if has_mismatch else "da Bilancio"
+            return calc_pe, f"Trailing {calc_pe:.1f}x ({note})", None, "ok"
 
     mcap = info.get("marketCap")
-    ni_s = get_statement_row(inc, ["Net Income", "Net Income Common Stockholders"])
-    if mcap is not None and mcap > 0 and not ni_s.empty and ni_s.iloc[-1] > 0:
-        calc_pe = float(mcap / ni_s.iloc[-1])
-        return calc_pe, f"Trailing {calc_pe:.1f}x (MCap/Utile)", None
+    if mcap is not None and mcap > 0 and not ni_s.empty and float(ni_s.iloc[-1]) > 0:
+        # Nota: su Londra marketCap è in GBP mentre price è in GBp; normalizziamo entrambi in valuta base
+        px_cur = info.get("currency") or ""
+        fin_cur = info.get("financialCurrency") or px_cur
+        b_px, _ = _normalize_subunit(px_cur)
+        b_fin, mult_fin = _normalize_subunit(fin_cur)
+        fx_mcap = get_fx_multiplier(b_fin, b_px) if b_fin != b_px else 1.0
+        if fx_mcap is not None:
+            ni_conv = float(ni_s.iloc[-1]) * mult_fin * fx_mcap
+            if ni_conv > 0:
+                calc_pe = float(mcap / ni_conv)
+                note = "MCap/Utile FX" if b_fin != b_px else "MCap/Utile"
+                return calc_pe, f"Trailing {calc_pe:.1f}x ({note})", None, "ok"
 
-    if info_limited:
-        return None, "N/D (Bilancio non disponibile)", None
-    return None, "N/A o Utili negativi", "Utili negativi o assenti: penalizzazione applicata sul pilastro Valutazione."
+    return None, "N/D (Dati non disponibili)", None, "missing"
 
 
 def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_years=5, use_dollar_vol=True):
@@ -488,39 +590,58 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
     rets = s_price.pct_change().dropna()
     current_price = info.get("currentPrice") or info.get("regularMarketPrice") or float(s_price.iloc[-1])
 
+    px_cur, fin_cur, fx_fin_to_px, has_cur_mismatch = get_currency_context(info)
+
     flags = []
     setup_signal = None
     next_earn_date, days_to_earn = extract_next_earnings_date(cal, ed)
     poc_lbl = format_poc_window_label(poc_years)
 
     if info_limited:
-        flags.append("Endpoint rapido Yahoo (t.info) limitato: P/E e crescita ricavi ricostruiti direttamente dai bilanci annuali.")
+        flags.append("Endpoint rapido Yahoo (t.info) limitato: alcuni dati ricostruiti dai bilanci annuali.")
+    if has_cur_mismatch:
+        if fx_fin_to_px is not None:
+            flags.append(f"Valute diverse rilevate: prezzo in {px_cur}, bilanci in {fin_cur}. Conversione FX automatica applicata.")
+        else:
+            flags.append(f"Mismatch valutario non convertibile ({px_cur} vs {fin_cur}): rapporti prezzo/bilancio impostati su N/D.")
 
     # 1. Valutazione
-    pe_used, val_display, pe_flag = get_clean_pe(info, inc, current_price, info_limited)
+    pe_used, val_display, pe_flag, pe_status = get_clean_pe(
+        info, inc, current_price, fx_fin_to_px, has_cur_mismatch, info_limited
+    )
     if pe_flag:
         flags.append(pe_flag)
-    val_score = linear_score(pe_used, low=10.0, high=45.0, invert=True) if pe_used is not None else (50.0 if info_limited else 15.0)
 
-    # 2. Qualità Cassa
+    if pe_status == "ok":
+        val_score = linear_score(pe_used, low=10.0, high=45.0, invert=True)
+        val_has_data = True
+    elif pe_status == "negative":
+        val_score = 15.0
+        val_has_data = True
+    else:
+        val_score = 50.0
+        val_has_data = False
+
+    # 2. Qualità Cassa (CROCI / ROE)
     croci_val, croci_label = compute_croci(info, cf, bs)
     if croci_val is None:
-        cash_score, cash_display = 50.0, "N/A"
+        cash_score, cash_display, cash_has_data = 50.0, "N/D", False
         if not info_limited:
-            flags.append("Dati di cassa incompleti: assegnato punteggio neutro (50).")
+            flags.append("Dati di cassa incompleti: pilastro Qualità Cassa privo di copertura.")
     else:
         cash_score = linear_score(croci_val, low=0.0, high=25.0, invert=False)
         cash_display = f"{croci_val:.1f}% ({croci_label})"
+        cash_has_data = True
 
-    # 3. Crescita & Stime
+    # 3. Crescita & Sorprese Utili
     rev_growth = info.get("revenueGrowth")
     rev_pct = rev_growth * 100.0 if rev_growth is not None else None
-    rev_note = ""
+    rev_tag = "Ricavi Q-YoY"
     if rev_pct is None:
         rev_s = get_statement_row(inc, ["Total Revenue", "Operating Revenue"])
         if len(rev_s) >= 2 and rev_s.iloc[-2] > 0:
             rev_pct = float((rev_s.iloc[-1] / rev_s.iloc[-2] - 1.0) * 100.0)
-            rev_note = " YoY"
+            rev_tag = "Ricavi Ann-YoY"
 
     avg_surprise = None
     if ed is not None and not ed.empty and "Surprise(%)" in ed.columns:
@@ -532,14 +653,16 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
     s_surp = linear_score(avg_surprise, low=-10.0, high=15.0) if avg_surprise is not None else None
     if s_rev is not None and s_surp is not None:
         growth_score = 0.6 * s_rev + 0.4 * s_surp
-        growth_display = f"Ricavi{rev_note} {rev_pct:+.1f}% | Surprise {avg_surprise:+.1f}%"
+        growth_display = f"{rev_tag} {rev_pct:+.1f}% | Sorpr. 4Q {avg_surprise:+.1f}%"
+        growth_has_data = True
     elif s_rev is not None:
         growth_score = s_rev
-        growth_display = f"Ricavi{rev_note} {rev_pct:+.1f}% (Surprise N/D)"
+        growth_display = f"{rev_tag} {rev_pct:+.1f}% (Sorpr. N/D)"
+        growth_has_data = True
     else:
-        growth_score, growth_display = 50.0, "N/A"
+        growth_score, growth_display, growth_has_data = 50.0, "N/D", False
 
-    # 4. Rischio Puro
+    # 4. Rischio Puro (Downside Volatility annualizzata + CVaR 5% giornaliero)
     downside_diff = np.minimum(0.0, rets)
     down_vol_pct = float(np.sqrt(np.mean(downside_diff ** 2)) * np.sqrt(252) * 100.0)
     q05 = np.percentile(rets, 5)
@@ -552,6 +675,7 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
 
     risk_score = linear_score(down_vol_pct, low=10.0, high=38.0, invert=True)
     risk_display = f"DownVol {down_vol_pct:.1f}% | CVaR 5% {cvar_5_pct:.2f}%"
+    risk_has_data = True
     if down_vol_pct > 30.0:
         flags.append(f"Volatilità negativa elevata ({down_vol_pct:.1f}% annua): calibrare con attenzione la size.")
 
@@ -562,6 +686,7 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
         dist_poc_pct = float((current_price - poc_price) / poc_price * 100.0)
         poc_score = score_poc_distance(dist_poc_pct)
         overhead_vol_pct = float(vp["volumes"][vp["centers"] > current_price].sum() / vp["total_vol"] * 100.0)
+        poc_has_data = True
 
         if -10.0 <= dist_poc_pct <= 10.0:
             pos_lbl = "nel cluster"
@@ -588,8 +713,9 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
         overhead_vol_pct = None
         poc_score = 50.0
         poc_display = "Dati settimanali non disponibili"
+        poc_has_data = False
 
-    # 6. Portfolio Fit
+    # 6. Portfolio Fit (Correlazione intera + Comportamento nel 5% di giorni peggiori del portafoglio)
     valid_port = [p for p in portfolio_tickers if p in port_prices.columns and p != ticker]
     corr_matrix = None
     if valid_port and ticker in port_prices.columns:
@@ -598,30 +724,38 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
             corr_matrix = port_rets.corr()
             avg_corr = float(corr_matrix.loc[ticker, valid_port].mean())
             ew_port = port_rets[valid_port].mean(axis=1)
-            down_days = port_rets[ew_port < 0]
-            down_corr = float(down_days.corr().loc[ticker, valid_port].mean()) if len(down_days) > 20 else avg_corr
+            q05_p = float(ew_port.quantile(0.05))
+            worst_mask = ew_port <= q05_p
+            tail_ticker = float(port_rets.loc[worst_mask, ticker].mean() * 100.0)
+            tail_port = float(ew_port.loc[worst_mask].mean() * 100.0)
 
-            blended_corr = 0.4 * avg_corr + 0.6 * down_corr
-            fit_score = linear_score(blended_corr, low=0.10, high=0.85, invert=True)
-            fit_display = f"Corr {avg_corr:.2f} | Downside {down_corr:.2f}"
-            if down_corr > 0.75:
-                flags.append(f"Alta correlazione nei ribassi ({down_corr:.2f}): rischio di crollo simultaneo col portafoglio.")
+            fit_score = linear_score(avg_corr, low=0.10, high=0.85, invert=True)
+            fit_display = f"Corr {avg_corr:.2f} | Coda 5% {tail_ticker:+.2f}%"
+            if avg_corr > 0.70:
+                flags.append(f"Alta correlazione col portafoglio ({avg_corr:.2f}): scarsa diversificazione.")
+            if tail_port < 0 and tail_ticker < tail_port * 1.4:
+                flags.append(f"Amplifica i crolli: nel 5% di sedute peggiori del portafoglio ({tail_port:+.2f}%) il titolo fa in media {tail_ticker:+.2f}%.")
         else:
             fit_score, fit_display = None, "Storico insufficiente"
     else:
         fit_score, fit_display = None, "Escluso (nessun portafoglio)"
 
     pillars = {
-        "Valutazione": {"score": val_score, "detail": val_display},
-        "Qualità Cassa": {"score": cash_score, "detail": cash_display},
-        "Crescita & Stime": {"score": growth_score, "detail": growth_display},
-        "Rischio (Downside)": {"score": risk_score, "detail": risk_display},
-        "Struttura POC": {"score": poc_score, "detail": poc_display},
-        "Portfolio Fit": {"score": fit_score, "detail": fit_display},
+        "Valutazione": {"score": val_score, "detail": val_display, "has_data": val_has_data},
+        "Qualità Cassa": {"score": cash_score, "detail": cash_display, "has_data": cash_has_data},
+        "Crescita & Sorprese": {"score": growth_score, "detail": growth_display, "has_data": growth_has_data},
+        "Rischio (Downside)": {"score": risk_score, "detail": risk_display, "has_data": risk_has_data},
+        "Struttura POC": {"score": poc_score, "detail": poc_display, "has_data": poc_has_data},
+        "Portfolio Fit": {"score": fit_score, "detail": fit_display, "has_data": fit_score is not None},
     }
+
+    core_names = ["Valutazione", "Qualità Cassa", "Crescita & Sorprese", "Rischio (Downside)", "Struttura POC"]
+    covered_core = sum(1 for k in core_names if pillars[k]["has_data"])
 
     return {
         "pillars": pillars,
+        "covered_core": covered_core,
+        "total_core": len(core_names),
         "flags": flags,
         "setup_signal": setup_signal,
         "next_earn_date": next_earn_date,
@@ -629,8 +763,15 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
         "volume_profile": vp,
         "drawdown": (cum / cum.cummax() - 1.0) * 100.0,
         "corr_matrix": corr_matrix,
+        "currency_ctx": {
+            "px_cur": px_cur,
+            "fin_cur": fin_cur,
+            "fx_fin_to_px": fx_fin_to_px,
+            "has_mismatch": has_cur_mismatch,
+        },
         "raw": {
             "pe": pe_used,
+            "pe_status": pe_status,
             "croci": croci_val,
             "rev_growth": rev_pct,
             "down_vol": down_vol_pct,
@@ -644,7 +785,7 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
         },
         "name": info.get("shortName", ticker),
         "sector": info.get("sector", "N/A"),
-        "currency": info.get("currency", ""),
+        "currency": px_cur,
         "price": current_price
     }
 
@@ -652,20 +793,24 @@ def compute_scorecard(ticker, portfolio_tickers, single_data, port_prices, poc_y
 # ==========================================
 # FUNZIONI REVERSE DCF, PORTAFOGLIO & REPORT
 # ==========================================
-def solve_implied_fcf_growth(market_cap, base_fcf, wacc, term_g, years=10):
-    if market_cap is None or base_fcf is None or market_cap <= 0 or base_fcf <= 0 or wacc <= term_g:
-        return None
+def solve_implied_fcf_growth(market_cap, base_fcf, ke, term_g, years=10):
+    """
+    Trova il CAGR FCF 10Y implicito scontando al costo dell'equity (ke).
+    Restituisce (g, status) con status in {'ok', 'below_min', 'above_max', 'invalid'}.
+    """
+    if market_cap is None or base_fcf is None or market_cap <= 0 or base_fcf <= 0 or ke <= term_g:
+        return None, "invalid"
 
     def dcf_value(g):
-        pv = sum(base_fcf * ((1.0 + g) ** t) / ((1.0 + wacc) ** t) for t in range(1, years + 1))
-        tv = (base_fcf * ((1.0 + g) ** years) * (1.0 + term_g)) / (wacc - term_g)
-        return pv + tv / ((1.0 + wacc) ** years)
+        pv = sum(base_fcf * ((1.0 + g) ** t) / ((1.0 + ke) ** t) for t in range(1, years + 1))
+        tv = (base_fcf * ((1.0 + g) ** years) * (1.0 + term_g)) / (ke - term_g)
+        return pv + tv / ((1.0 + ke) ** years)
 
     lo, hi = -0.35, 1.00
     if dcf_value(lo) > market_cap:
-        return lo
+        return None, "below_min"
     if dcf_value(hi) < market_cap:
-        return hi
+        return None, "above_max"
 
     for _ in range(60):
         mid = 0.5 * (lo + hi)
@@ -673,7 +818,23 @@ def solve_implied_fcf_growth(market_cap, base_fcf, wacc, term_g, years=10):
             lo = mid
         else:
             hi = mid
-    return 0.5 * (lo + hi)
+    return 0.5 * (lo + hi), "ok"
+
+
+def convert_fcf_to_mcap_currency(base_fcf, info):
+    """Converte il FCF (in financialCurrency) nella valuta della Market Cap (valuta base di quotazione)."""
+    if base_fcf is None:
+        return None, False
+    px_cur = info.get("currency") or ""
+    fin_cur = info.get("financialCurrency") or px_cur
+    b_px, _ = _normalize_subunit(px_cur)
+    b_fin, mult_fin = _normalize_subunit(fin_cur)
+    if b_fin == b_px:
+        return float(base_fcf) * mult_fin, False
+    fx = get_fx_multiplier(b_fin, b_px)
+    if fx is None:
+        return None, True
+    return float(base_fcf) * mult_fin * fx, False
 
 
 def extract_financial_kpis(single_data):
@@ -712,9 +873,18 @@ def extract_financial_kpis(single_data):
         nd_ebitda = float((float(debt_s.iloc[-1]) - cash_last) / float(ebitda_s.iloc[-1]))
 
     mcap = info.get("marketCap")
-    base_fcf = float(fcf_s.iloc[-1]) if not fcf_s.empty else info.get("freeCashflow")
-    fcf_yield = (base_fcf / mcap) * 100.0 if (mcap and base_fcf and mcap > 0) else None
-    implied_g_10 = solve_implied_fcf_growth(mcap, base_fcf, 0.10, 0.025, years=10)
+    raw_fcf = float(fcf_s.iloc[-1]) if not fcf_s.empty else info.get("freeCashflow")
+    conv_fcf, fx_err = convert_fcf_to_mcap_currency(raw_fcf, info)
+
+    is_fin = info.get("sector") == "Financial Services"
+    fcf_yield = None
+    implied_g_10 = None
+    if not is_fin and not fx_err and mcap and conv_fcf and mcap > 0 and conv_fcf > 0:
+        fcf_yield = (conv_fcf / mcap) * 100.0
+        g_val, g_st = solve_implied_fcf_growth(mcap, conv_fcf, 0.10, 0.025, years=10)
+        if g_st == "ok" and g_val is not None:
+            implied_g_10 = g_val * 100.0
+
     hist_fcf_cagr = None
     if len(fcf_s) >= 2 and fcf_s.iloc[0] > 0 and fcf_s.iloc[-1] > 0:
         hist_fcf_cagr = ((fcf_s.iloc[-1] / fcf_s.iloc[0]) ** (1.0 / (len(fcf_s) - 1)) - 1.0) * 100.0
@@ -724,7 +894,7 @@ def extract_financial_kpis(single_data):
         "fcf_to_ni": fcf_to_ni,
         "nd_ebitda": nd_ebitda,
         "fcf_yield": fcf_yield,
-        "implied_g_10": implied_g_10 * 100.0 if implied_g_10 is not None else None,
+        "implied_g_10": implied_g_10,
         "hist_fcf_cagr": hist_fcf_cagr,
     }
 
@@ -736,13 +906,15 @@ def build_markdown_report(ticker, res, active_weights, final_score, verdict, siz
         f"{res['next_earn_date'].strftime('%d/%m/%Y')} (tra {res['days_to_earn']} giorni)"
         if res["next_earn_date"] is not None else "Non disponibile"
     )
+    score_line = f"**{final_score:.1f}/100** — {verdict}" if final_score is not None else verdict
 
     lines = [
         f"# Scheda Operativa — {res['name']} ({ticker})",
         f"- **Data analisi:** {today_str}",
         f"- **Settore:** {res['sector']}",
         f"- **Prezzo:** {res['price']:.2f} {res['currency']}",
-        f"- **Score Finale:** **{final_score:.1f}/100** — {verdict}",
+        f"- **Copertura dati:** {res['covered_core']}/{res['total_core']} pilastri aziendali",
+        f"- **Score Finale:** {score_line}",
         f"- **Position Sizing suggerito:** {sizing}",
         f"- **Prossimi Utili:** {earn_str}",
         "",
@@ -751,7 +923,7 @@ def build_markdown_report(ticker, res, active_weights, final_score, verdict, siz
         "| :--- | :---: | :---: | :--- |",
     ]
     for k, v in res["pillars"].items():
-        sc_txt = f"{v['score']:.0f}/100" if v["score"] is not None else "N/A"
+        sc_txt = f"{v['score']:.0f}/100" if (v["score"] is not None and v["has_data"]) else "N/D"
         lines.append(f"| {k} | {sc_txt} | {active_weights[k]*100:.1f}% | {v['detail']} |")
 
     lines.extend(["", f"## Volume Profile & Livelli POC ({poc_lbl} · {poc_mode})"])
@@ -779,7 +951,7 @@ def build_markdown_report(ticker, res, active_weights, final_score, verdict, siz
 
     lines.extend([
         "",
-        "## Bilanci & Reverse DCF (WACC 10% · g_term 2.5%)",
+        "## Bilanci & Reverse DCF (Costo Equity 10% · g_term 2.5%)",
         f"- **CAGR Ricavi Storico:** {rev_cagr_txt}",
         f"- **FCF / Utile Netto:** {fcf_ni_txt}",
         f"- **Debito Netto / EBITDA:** {nd_ebitda_txt}",
@@ -809,15 +981,17 @@ def build_markdown_report(ticker, res, active_weights, final_score, verdict, siz
 
 def portfolio_stats(rets_df, weights_arr, mar_annual=0.02):
     port_r = rets_df.values @ weights_arr
-    ann_ret = (1.0 + port_r.mean()) ** 252 - 1.0
-    ann_vol = port_r.std() * np.sqrt(252)
+    eq = pd.Series((1.0 + port_r).cumprod(), index=rets_df.index)
+
+    # CAGR geometrico reale (evita il bias positivo da volatility drag)
+    ann_ret = float(eq.iloc[-1] ** (252.0 / len(eq)) - 1.0)
+    ann_vol = float(port_r.std() * np.sqrt(252))
 
     mar_d = (1.0 + mar_annual) ** (1.0 / 252.0) - 1.0
     down_d = np.minimum(0.0, port_r - mar_d)
-    down_vol = np.sqrt(np.mean(down_d ** 2)) * np.sqrt(252)
+    down_vol = float(np.sqrt(np.mean(down_d ** 2)) * np.sqrt(252))
     sortino = (ann_ret - mar_annual) / down_vol if down_vol > 0 else 0.0
 
-    eq = pd.Series((1.0 + port_r).cumprod(), index=rets_df.index)
     dd = (eq / eq.cummax() - 1.0) * 100.0
     max_dd = float(dd.min())
 
@@ -904,6 +1078,7 @@ res = compute_scorecard(
 final_score = None
 active_weights = STANDARD_WEIGHTS.copy()
 verdict, color, sizing = "", "#8B949E", ""
+has_enough_data = False
 
 if res is not None:
     has_portfolio = res["corr_matrix"] is not None
@@ -913,18 +1088,23 @@ if res is not None:
     total_w = sum(active_raw.values()) or 1.0
     active_weights = {k: v / total_w for k, v in active_raw.items()}
 
-    final_score = sum(
-        res["pillars"][k]["score"] * active_weights[k]
-        for k in active_weights
-        if res["pillars"][k]["score"] is not None
-    )
-
-    if final_score >= 70:
-        verdict, color, sizing = "CANDIDATO FORTE", "#2EA043", "3.5% – 5.0% (Equal-weight 20-30 titoli)"
-    elif final_score >= 52:
-        verdict, color, sizing = "WATCHLIST / NEUTRO", "#D29922", "0% – 2.5% (Attendere trigger o prezzo migliore)"
+    # Copertura dati: sospende il verdetto se mancano 2 o più pilastri aziendali
+    has_enough_data = res["covered_core"] >= 4
+    if has_enough_data:
+        final_score = sum(
+            res["pillars"][k]["score"] * active_weights[k]
+            for k in active_weights
+            if res["pillars"][k]["score"] is not None
+        )
+        if final_score >= 70:
+            verdict, color, sizing = "CANDIDATO FORTE", "#2EA043", "3.5% – 5.0% (Equal-weight 20-30 titoli)"
+        elif final_score >= 52:
+            verdict, color, sizing = "WATCHLIST / NEUTRO", "#D29922", "0% – 2.5% (Attendere trigger o prezzo migliore)"
+        else:
+            verdict, color, sizing = "SCARTATO", "#F85149", "0% (Non supera la soglia sistematica)"
     else:
-        verdict, color, sizing = "SCARTATO", "#F85149", "0% (Non supera la soglia sistematica)"
+        final_score = None
+        verdict, color, sizing = "DATI INSUFFICIENTI", "#8B949E", "Non calcolabile (mancano 2+ pilastri)"
 
     fin_kpi_report = extract_financial_kpis(single_data)
     md_report = build_markdown_report(
@@ -964,6 +1144,12 @@ with tab_score:
     elif res is None:
         st.error("Serie storica insufficiente (servono almeno 60 sedute di borsa).")
     else:
+        if not has_enough_data:
+            st.warning(
+                f"Copertura dati parziale (**{res['covered_core']}/{res['total_core']}** pilastri aziendali disponibili). "
+                "Il verdetto viene sospeso per evitare punteggi falsati. Premi **Svuota Cache & Riprova** se Yahoo Finance è momentaneamente limitato."
+            )
+
         if res["days_to_earn"] is not None and 0 <= res["days_to_earn"] <= 14:
             st.error(
                 f"📅 **Event Risk — Trimestrale tra {res['days_to_earn']} giorni "
@@ -978,15 +1164,20 @@ with tab_score:
             f"Prossimi utili: <b>{res['next_earn_date'].strftime('%d/%m/%Y')}</b> (tra {res['days_to_earn']} gg)"
             if res["next_earn_date"] is not None else "Prossimi utili: <b>N/D</b>"
         )
+        score_html = (
+            f"{final_score:.1f}<span style='font-size:1.3rem; color:#8B949E;'>/100</span>"
+            if final_score is not None else "N/D"
+        )
 
         c1, c2 = st.columns([1.2, 2.2], gap="large")
         with c1:
             st.markdown(f"""
             <div class="score-card">
                 <div class="muted">{res['name']} ({ticker_input}) · {res['sector']}</div>
-                <div class="score-value" style="color: {color};">{final_score:.1f}<span style="font-size:1.3rem; color:#8B949E;">/100</span></div>
+                <div class="score-value" style="color: {color};">{score_html}</div>
                 <div class="verdict-badge" style="background-color:{color}22; color:{color}; border: 1px solid {color};">{verdict}</div>
                 <div class="muted" style="margin-top:0.9rem;">Prezzo attuale: <b>{res['price']:.2f} {res['currency']}</b></div>
+                <div class="muted" style="margin-top:0.3rem;">Copertura dati: <b>{res['covered_core']}/{res['total_core']} pilastri</b></div>
                 <div class="muted" style="margin-top:0.3rem;">Position Sizing suggerito: <b>{sizing}</b></div>
                 <div class="muted" style="margin-top:0.3rem;">{earn_line}</div>
             </div>
@@ -1041,8 +1232,8 @@ with tab_score:
             with cols[idx % 3]:
                 s = v["score"]
                 w_pct = active_weights[k] * 100.0
-                if s is None:
-                    score_txt, bar_color, bar_width = "N/A", "#484F58", 0
+                if s is None or not v["has_data"]:
+                    score_txt, bar_color, bar_width = "N/D", "#484F58", 0
                 else:
                     score_txt = f"{s:.0f}/100"
                     bar_color = "#2EA043" if s >= 70 else ("#D29922" if s >= 45 else "#F85149")
@@ -1113,18 +1304,20 @@ with tab_poc:
     else:
         st.subheader(f"Volume Profile Weekly ({poc_lbl_ui}) · POC & Nodi Secondari — {ticker_input}")
 
-        with st.expander("ℹ️ Cos'è il POC, cosa sono gli HVN e l'Overhead Volume?"):
+        with st.expander("ℹ️ Cos'è il POC, cosa sono gli HVN e nota sui prezzi rettificati"):
             st.markdown("""
             **POC (Point of Control):** indica il centro della fascia di prezzo con il volume di scambi più alto nella finestra scelta (regolabile fino a 20 anni o Max dalla sidebar). Agisce come un **cluster volumetrico** attorno al livello.
 
             **HVN (High Volume Nodes — linee punteggiate gialle):** fino a 2 picchi secondari di volume ben separati dal POC principale. Mostrano il supporto successivo se il POC cede o il primo vero ostacolo sopra il prezzo.
 
-            **Overhead Volume (%):** la quota di volumi scambiati *sopra* il prezzo attuale. Più è bassa, meno volumi restano intrappolati sopra la testa in caso di risalita.
+            **Overhead Volume (%):** la quota di volumi scambiati *sopra* il prezzo attuale.
+
+            **Nota per il confronto con TradingView:** Yahoo Finance fornisce serie storiche rettificate per split e dividendi (`auto_adjust=True`). Su titoli con dividendi elevati, i livelli storici del POC possono differire da TradingView a meno di attivare il tasto **ADJ** in basso a destra sul grafico di TradingView.
 
             **Curva di Scoring POC:**
             * **Dentro il cluster (`-10%` a `+10%`) → Score 75–100:** zona ideale (picco tra `0%` e `+5%`).
-            * **Lontano sopra (`+15%` a `+40%`) → Score 40–72:** il supporto principale è rimasto distante in basso.
-            * **Lontano sotto (`-20%` a `-35%`) → Score 18–25:** il grosso del cluster volumetrico sta sopra la testa come resistenza.
+            * **Lontano sopra (`+15%` a `+40%`) → Score 40–72:** supporto principale distante in basso.
+            * **Lontano sotto (`-20%` a `-35%`) → Score 18–25:** cluster volumetrico sopra la testa come resistenza.
             """)
 
         vp = res["volume_profile"]
@@ -1170,8 +1363,8 @@ with tab_poc:
                 st.error(f"**Lettura rapida:** {ticker_input} quota lontano sotto il POC ({dist_poc:+.1f}%). Il cluster principale di volumi sta sopra la testa come resistenza.")
 
             st.caption(
-                f"Modalità: **{poc_mode}** · {POC_BINS} fasce di prezzo · "
-                f"Intervallo effettivo: **{vp['start_date'].strftime('%Y-%m-%d')}** → **{vp['end_date'].strftime('%Y-%m-%d')}**"
+                f"Modalità: **{poc_mode}** · {POC_BINS} fasce di prezzo · Prezzi rettificati (ADJ) · "
+                f"Intervallo: **{vp['start_date'].strftime('%Y-%m-%d')}** → **{vp['end_date'].strftime('%Y-%m-%d')}**"
             )
 
             fig_vp = go.Figure()
@@ -1285,6 +1478,7 @@ with tab_fin:
         bs = single_data["balance_sheet"]
         info = single_data["info"]
 
+        fin_cur = info.get("financialCurrency") or info.get("currency") or ""
         rev_s = get_statement_row(inc, ["Total Revenue", "Operating Revenue"])
         opinc_s = get_statement_row(inc, ["Operating Income", "EBIT"])
         ni_s = get_statement_row(inc, ["Net Income", "Net Income Common Stockholders"])
@@ -1301,14 +1495,14 @@ with tab_fin:
         debt_s = get_statement_row(bs, ["Total Debt"])
         cash_s = get_statement_row(bs, ["Cash And Cash Equivalents"])
 
-        st.subheader(f"Radiografia Bilanci Annuali — {ticker_input}")
+        st.subheader(f"Radiografia Bilanci Annuali — {ticker_input} ({fin_cur})")
 
         with st.expander("ℹ️ Come leggere i dati di bilancio (senza gergo contabile)"):
             st.markdown("""
-            * **Ricavi vs Free Cash Flow (FCF):** i ricavi sono il fatturato totale. Il **Free Cash Flow** è il denaro reale rimasto in cassa a fine anno dopo aver pagato tutte le spese e gli investimenti: è la vera benzina dell'azienda.
-            * **Margine Operativo (%):** quanto resta su ogni 100 € venduti dopo i costi operativi (prima di tasse e interessi). Un margine alto e stabile indica un business con vantaggio competitivo.
-            * **FCF / Utile Netto (Qualità degli utili):** verifica se l'utile dichiarato sul bilancio entra davvero in banca. Intorno o sopra **1.0x (100%)** i profitti sono solidi; stabilmente sotto **0.8x** indica utili in parte "di carta".
-            * **Debito Netto / EBITDA:** dice quanti anni di profitti operativi servono per azzerare il debito (al netto della cassa già disponibile). Sotto **2.0x** è sano; un numero **negativo** significa che l'azienda ha più cassa che debiti.
+            * **Ricavi vs Free Cash Flow (FCF):** i ricavi sono il fatturato totale. Il **Free Cash Flow** è il denaro reale rimasto in cassa a fine anno dopo aver pagato tutte le spese e gli investimenti.
+            * **Margine Operativo (%):** quanto resta su ogni 100 € venduti dopo i costi operativi, prima di tasse e interessi.
+            * **FCF / Utile Netto (Qualità degli utili):** verifica se l'utile dichiarato entra davvero in banca. Intorno o sopra **1.0x (100%)** i profitti sono solidi; stabilmente sotto **0.8x** segnala utili in parte contabili.
+            * **Debito Netto / EBITDA:** anni di profitto operativo necessari per azzerare il debito al netto della cassa. Sotto **2.0x** la struttura è sana; un numero **negativo** indica più cassa che debiti.
             """)
 
         if rev_s.empty and fcf_s.empty:
@@ -1318,11 +1512,11 @@ with tab_fin:
             with f1:
                 fig_rev = go.Figure()
                 if not rev_s.empty:
-                    fig_rev.add_trace(go.Bar(x=rev_s.index, y=rev_s.values / 1e9, name="Ricavi (Mld)", marker_color="#58A6FF"))
+                    fig_rev.add_trace(go.Bar(x=rev_s.index, y=rev_s.values / 1e9, name=f"Ricavi (Mld {fin_cur})", marker_color="#58A6FF"))
                 if not fcf_s.empty:
-                    fig_rev.add_trace(go.Bar(x=fcf_s.index, y=fcf_s.values / 1e9, name="Free Cash Flow (Mld)", marker_color="#2EA043"))
+                    fig_rev.add_trace(go.Bar(x=fcf_s.index, y=fcf_s.values / 1e9, name=f"Free Cash Flow (Mld {fin_cur})", marker_color="#2EA043"))
                 fig_rev.update_layout(
-                    title="Ricavi vs Free Cash Flow (Miliardi)",
+                    title=f"Ricavi vs Free Cash Flow (Miliardi {fin_cur})",
                     barmode="group",
                     template="plotly_dark",
                     paper_bgcolor="rgba(0,0,0,0)",
@@ -1382,67 +1576,93 @@ with tab_fin:
 
         with st.expander("ℹ️ Cos'è il Reverse DCF e quali ipotesi usa?"):
             st.markdown("""
-            **L'idea in due righe:** invece di provare a indovinare il prezzo "giusto" dell'azione, il calcolo parte dal prezzo di borsa di oggi e risponde a una domanda concreta: **di quanto deve crescere ogni anno la cassa dell'azienda nei prossimi 10 anni per giustificare il prezzo attuale?**
+            **L'idea:** il calcolo parte dalla capitalizzazione di mercato attuale (Equity Value) e trova il tasso di crescita annuo del Free Cash Flow necessario nei prossimi 10 anni per giustificare quel prezzo.
 
-            **Le tre ipotesi del modello:**
-            * **WACC (Rendimento richiesto):** il rendimento annuo minimo che pretendi per comprare il titolo (10% di default). Più alzi l'asticella, più crescita servirà all'azienda per soddisfarti.
-            * **Crescita terminale perpetua:** dal decimo anno in poi si assume che l'azienda maturi e cresca al ritmo dell'inflazione di lungo periodo (2.5% di default).
-            * **Base di partenza:** proietta l'ultimo Free Cash Flow annuale. Se l'ultimo anno ha avuto investimenti eccezionali o una cassa insolitamente bassa, il dato va preso con cautela.
-
-            **Come leggerlo:** confronta la **Crescita FCF Implicita (10Y)** con il **CAGR FCF Storico**. Se il mercato richiede una crescita molto più bassa di quella storica, il prezzo lascia margine di sicurezza; se richiede una crescita molto più alta, il titolo sconta aspettative aggressive. Il **FCF Yield** indica infine quanta cassa attuale incassi rispetto al prezzo pagato (5% = paghi l'azienda 20 volte la sua cassa annua).
+            **Le ipotesi del modello:**
+            * **Costo dell'Equity / Rendimento richiesto ($k_e$):** il rendimento annuo minimo che pretendi come azionista (10% di default). Essendo confrontato con il Market Cap, si usa il costo dell'equity e non il WACC.
+            * **Crescita terminale perpetua:** dal decimo anno in poi l'azienda matura e cresce al ritmo dell'inflazione di lungo periodo (2.5% di default).
+            * **Limiti:** proietta l'ultimo FCF annuale (convertito automaticamente nella valuta del Market Cap per gli ADR). Non si applica a banche e assicurazioni.
             """)
 
-        r1, r2 = st.columns(2)
-        with r1:
-            wacc_in = st.slider("Rendimento richiesto / WACC (%)", 6.0, 15.0, 10.0, 0.5) / 100.0
-        with r2:
-            term_g_in = st.slider("Crescita terminale perpetua (%)", 1.0, 4.0, 2.5, 0.5) / 100.0
-
-        mcap = info.get("marketCap")
-        base_fcf = float(fcf_s.iloc[-1]) if not fcf_s.empty else info.get("freeCashflow")
-
-        if mcap is None or base_fcf is None or base_fcf <= 0:
-            st.warning("Reverse DCF non applicabile: Free Cash Flow nullo, negativo o Market Cap non disponibile.")
+        if info.get("sector") == "Financial Services":
+            st.info("Reverse DCF disabilitato per il settore **Financial Services** (banche e assicurazioni): per i finanziari il Free Cash Flow non riflette il capitale distribuibile agli azionisti.")
         else:
-            implied_g = solve_implied_fcf_growth(mcap, base_fcf, wacc_in, term_g_in, years=10)
-            hist_fcf_cagr = None
-            if len(fcf_s) >= 2 and fcf_s.iloc[0] > 0 and fcf_s.iloc[-1] > 0:
-                hist_fcf_cagr = ((fcf_s.iloc[-1] / fcf_s.iloc[0]) ** (1.0 / (len(fcf_s) - 1)) - 1.0) * 100.0
+            r1, r2 = st.columns(2)
+            with r1:
+                ke_in = st.slider("Costo dell'Equity / Rendimento richiesto (%)", 6.0, 15.0, 10.0, 0.5) / 100.0
+            with r2:
+                term_g_in = st.slider("Crescita terminale perpetua (%)", 1.0, 4.0, 2.5, 0.5) / 100.0
 
-            m1, m2, m3 = st.columns(3)
-            with m1:
-                st.metric("Crescita FCF Implicita (10Y)", f"{implied_g*100:.1f}% / anno")
-            with m2:
-                st.metric("CAGR FCF Storico", f"{hist_fcf_cagr:.1f}% / anno" if hist_fcf_cagr is not None else "N/D")
-            with m3:
-                fcf_yield = (base_fcf / mcap) * 100.0
-                st.metric("FCF Yield Attuale", f"{fcf_yield:.2f}%")
+            mcap = info.get("marketCap")
+            raw_fcf = float(fcf_s.iloc[-1]) if not fcf_s.empty else info.get("freeCashflow")
+            base_fcf, fx_err = convert_fcf_to_mcap_currency(raw_fcf, info)
 
-            imp_pct = implied_g * 100.0
-            if hist_fcf_cagr is not None:
-                if imp_pct <= hist_fcf_cagr - 3.0 and imp_pct <= 18.0:
-                    st.success(f"**Lettura rapida:** per ottenere il {wacc_in*100:.1f}% annuo serve una crescita della cassa del **{imp_pct:.1f}%**, inferiore al passo storico ({hist_fcf_cagr:.1f}%). Aspettative ragionevoli.")
-                elif imp_pct <= hist_fcf_cagr + 4.0 and imp_pct <= 22.0:
-                    st.info(f"**Lettura rapida:** il prezzo sconta una crescita del **{imp_pct:.1f}%** annuo, sostanzialmente in linea con la storia recente ({hist_fcf_cagr:.1f}%). Valutazione equilibrata.")
-                else:
-                    st.warning(f"**Lettura rapida:** il mercato sta prezzando una crescita del **{imp_pct:.1f}%** annuo per 10 anni (storico: {hist_fcf_cagr:.1f}%). Aspettative esigenti: margine di errore ridotto.")
+            if fx_err:
+                st.warning("Reverse DCF non calcolabile: valuta dei bilanci diversa dalla valuta di quotazione e tasso di cambio non disponibile.")
+            elif mcap is None or base_fcf is None or base_fcf <= 0:
+                st.warning("Reverse DCF non applicabile: Free Cash Flow nullo, negativo o Market Cap non disponibile.")
             else:
-                if imp_pct <= 10.0:
-                    st.success(f"**Lettura rapida:** il prezzo sconta una crescita moderata (**{imp_pct:.1f}%** annuo) per generare un rendimento del {wacc_in*100:.1f}%.")
-                elif imp_pct <= 20.0:
-                    st.info(f"**Lettura rapida:** il prezzo sconta una crescita sostenuta (**{imp_pct:.1f}%** annuo) nei prossimi 10 anni.")
-                else:
-                    st.warning(f"**Lettura rapida:** il prezzo sconta una crescita molto aggressiva (**{imp_pct:.1f}%** annuo per 10 anni).")
+                implied_g, g_status = solve_implied_fcf_growth(mcap, base_fcf, ke_in, term_g_in, years=10)
+                hist_fcf_cagr = None
+                if len(fcf_s) >= 2 and fcf_s.iloc[0] > 0 and fcf_s.iloc[-1] > 0:
+                    hist_fcf_cagr = ((fcf_s.iloc[-1] / fcf_s.iloc[0]) ** (1.0 / (len(fcf_s) - 1)) - 1.0) * 100.0
 
-            sens_rows = []
-            for w_test in [0.08, 0.09, 0.10, 0.11, 0.12]:
-                g_req = solve_implied_fcf_growth(mcap, base_fcf, w_test, term_g_in, years=10)
-                sens_rows.append({
-                    "Rendimento Richiesto (WACC)": f"{w_test*100:.1f}%",
-                    "Crescita Terminale": f"{term_g_in*100:.1f}%",
-                    "CAGR FCF 10Y Richiesto": f"{g_req*100:.1f}%" if g_req is not None else "N/D"
-                })
-            st.dataframe(pd.DataFrame(sens_rows), hide_index=True, use_container_width=True)
+                if g_status == "ok":
+                    imp_disp = f"{implied_g*100:.1f}% / anno"
+                elif g_status == "above_max":
+                    imp_disp = "> +100% / anno"
+                elif g_status == "below_min":
+                    imp_disp = "< -35% / anno"
+                else:
+                    imp_disp = "N/D"
+
+                m1, m2, m3 = st.columns(3)
+                with m1:
+                    st.metric("Crescita FCF Implicita (10Y)", imp_disp)
+                with m2:
+                    st.metric("CAGR FCF Storico", f"{hist_fcf_cagr:.1f}% / anno" if hist_fcf_cagr is not None else "N/D")
+                with m3:
+                    fcf_yield = (base_fcf / mcap) * 100.0
+                    st.metric("FCF Yield Attuale", f"{fcf_yield:.2f}%")
+
+                if g_status == "above_max":
+                    st.warning("**Lettura rapida:** il prezzo attuale richiede una crescita superiore al 100% annuo per 10 anni (o l'ultimo FCF è temporaneamente depresso da investimenti eccezionali).")
+                elif g_status == "below_min":
+                    st.warning("**Lettura rapida:** il prezzo attuale sconta una contrazione del FCF peggiore del -35% annuo per 10 anni (o l'ultimo FCF è anomalo al rialzo).")
+                elif g_status == "ok":
+                    imp_pct = implied_g * 100.0
+                    if hist_fcf_cagr is not None:
+                        if imp_pct <= hist_fcf_cagr - 3.0 and imp_pct <= 18.0:
+                            st.success(f"**Lettura rapida:** per ottenere il {ke_in*100:.1f}% annuo serve una crescita della cassa del **{imp_pct:.1f}%**, inferiore al passo storico ({hist_fcf_cagr:.1f}%). Aspettative ragionevoli.")
+                        elif imp_pct <= hist_fcf_cagr + 4.0 and imp_pct <= 22.0:
+                            st.info(f"**Lettura rapida:** il prezzo sconta una crescita del **{imp_pct:.1f}%** annuo, in linea con la storia recente ({hist_fcf_cagr:.1f}%). Valutazione equilibrata.")
+                        else:
+                            st.warning(f"**Lettura rapida:** il mercato prezza una crescita del **{imp_pct:.1f}%** annuo per 10 anni (storico: {hist_fcf_cagr:.1f}%). Aspettative esigenti.")
+                    else:
+                        if imp_pct <= 10.0:
+                            st.success(f"**Lettura rapida:** il prezzo sconta una crescita moderata (**{imp_pct:.1f}%** annuo) per generare il {ke_in*100:.1f}%.")
+                        elif imp_pct <= 20.0:
+                            st.info(f"**Lettura rapida:** il prezzo sconta una crescita sostenuta (**{imp_pct:.1f}%** annuo) nei prossimi 10 anni.")
+                        else:
+                            st.warning(f"**Lettura rapida:** il prezzo sconta una crescita molto aggressiva (**{imp_pct:.1f}%** annuo per 10 anni).")
+
+                sens_rows = []
+                for k_test in [0.08, 0.09, 0.10, 0.11, 0.12]:
+                    g_req, st_req = solve_implied_fcf_growth(mcap, base_fcf, k_test, term_g_in, years=10)
+                    if st_req == "ok" and g_req is not None:
+                        g_txt = f"{g_req*100:.1f}%"
+                    elif st_req == "above_max":
+                        g_txt = "> +100%"
+                    elif st_req == "below_min":
+                        g_txt = "< -35%"
+                    else:
+                        g_txt = "N/D"
+                    sens_rows.append({
+                        "Costo Equity Richiesto": f"{k_test*100:.1f}%",
+                        "Crescita Terminale": f"{term_g_in*100:.1f}%",
+                        "CAGR FCF 10Y Richiesto": g_txt
+                    })
+                st.dataframe(pd.DataFrame(sens_rows), hide_index=True, use_container_width=True)
 
 
 # ==========================================
@@ -1479,7 +1699,7 @@ with tab_port:
                 delta_color="inverse"
             )
             k2.metric(
-                "Sortino Portafoglio",
+                "Sortino Portafoglio (CAGR)",
                 f"{stats_after['sortino']:.2f}",
                 delta=f"{stats_after['sortino'] - stats_before['sortino']:+.2f}"
             )
@@ -1597,6 +1817,7 @@ with tab_peer:
                             "Ticker": tk,
                             "Nome": sc["name"],
                             "P/E": sc["raw"]["pe"],
+                            "PE_Status": sc["raw"]["pe_status"],
                             "CROCI (%)": sc["raw"]["croci"],
                             "Crescita Ricavi (%)": sc["raw"]["rev_growth"],
                             "DownVol (%)": sc["raw"]["down_vol"],
@@ -1612,17 +1833,23 @@ with tab_peer:
             else:
                 df_peer = pd.DataFrame(rows)
 
-                r_pe = df_peer["P/E"].rank(ascending=False, pct=True).fillna(0.50) * 100.0
+                # Penalizza a 15/100 solo le aziende con utili davvero negativi; neutro (50) se dato mancante
+                r_pe_raw = df_peer["P/E"].rank(ascending=False, pct=True) * 100.0
+                r_pe = np.where(
+                    df_peer["P/E"].notna(),
+                    r_pe_raw,
+                    np.where(df_peer["PE_Status"] == "negative", 15.0, 50.0)
+                )
                 r_croci = df_peer["CROCI (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
                 r_grow = df_peer["Crescita Ricavi (%)"].rank(ascending=True, pct=True).fillna(0.50) * 100.0
                 r_risk = df_peer["DownVol (%)"].rank(ascending=False, pct=True).fillna(0.50) * 100.0
                 r_poc = df_peer["Score POC"].fillna(50.0)
 
-                w5 = {k: STANDARD_WEIGHTS[k] / 0.85 for k in ["Valutazione", "Qualità Cassa", "Crescita & Stime", "Rischio (Downside)", "Struttura POC"]}
+                w5 = {k: STANDARD_WEIGHTS[k] / 0.85 for k in ["Valutazione", "Qualità Cassa", "Crescita & Sorprese", "Rischio (Downside)", "Struttura POC"]}
                 df_peer["Score Settoriale"] = (
                     w5["Valutazione"] * r_pe +
                     w5["Qualità Cassa"] * r_croci +
-                    w5["Crescita & Stime"] * r_grow +
+                    w5["Crescita & Sorprese"] * r_grow +
                     w5["Rischio (Downside)"] * r_risk +
                     w5["Struttura POC"] * r_poc
                 ).round(1)
@@ -1767,7 +1994,6 @@ with tab_radar:
             f"**{len(df_radar)} titoli** valutati sui 5 pilastri · Ultimo aggiornamento: **{last_upd}**"
         )
 
-        # Selettore rapido modalità
         preset = st.radio(
             "Modalità di filtraggio",
             options=["🌟 Classifica Generale (Scorecard)", "🎯 Caccia Setup POC (Drawdown >= 20% + Cluster)"],
@@ -1811,7 +2037,6 @@ with tab_radar:
         with fc7:
             hide_earn_risk = st.checkbox("Escludi trimestrali < 14gg", value=False)
 
-        # Applicazione filtri istantanea
         dff = df_radar.copy()
         dff = dff[dff["Score Generale"] >= min_score]
         if min_dd_val < 0:
