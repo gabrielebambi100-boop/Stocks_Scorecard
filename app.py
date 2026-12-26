@@ -1976,29 +1976,46 @@ with tab_peer:
 
 
 # ==========================================
-# TAB 6: RADAR MERCATO (DA CSV PRE-CALCOLATO)
+# TAB 6: RADAR MERCATO (USA + ITALIA + EUROPA)
 # ==========================================
 with tab_radar:
-    st.subheader("🏆 Radar Mercato — Classifica Generale & Caccia Setup POC")
+    st.subheader("🏆 Radar Mercato — USA, Italia & Europa")
     df_radar = load_radar_csv(RADAR_CSV_PATH)
 
     if df_radar is None or df_radar.empty:
         st.info(
             "Il file **`radar_market.csv`** non è ancora presente nel repository. "
-            "Per generarlo la prima volta: vai su GitHub → scheda **Actions** → seleziona **Aggiorna Radar Mercato** → clicca **Run workflow**."
+            "Per generarlo: vai su GitHub → scheda **Actions** → **Aggiorna Radar Mercato** → **Run workflow**."
         )
     else:
         last_upd = str(df_radar["Aggiornato"].iloc[0]) if "Aggiornato" in df_radar.columns else "N/D"
+        area_summary = ""
+        if "Area" in df_radar.columns:
+            counts = df_radar["Area"].value_counts().to_dict()
+            area_summary = " (" + ", ".join(f"{k}: {v}" for k, v in counts.items()) + ")"
+
         st.caption(
-            f"Database pre-calcolato tramite imbuto a 2 stadi su mercato USA (Big, Mid e Small Cap liquide) · "
-            f"**{len(df_radar)} titoli** valutati sui 5 pilastri · Ultimo aggiornamento: **{last_upd}**"
+            f"Database pre-calcolato a 2 stadi · **{len(df_radar)} titoli**{area_summary} · "
+            f"Ultimo aggiornamento: **{last_upd}**"
         )
 
-        preset = st.radio(
-            "Modalità di filtraggio",
-            options=["🌟 Classifica Generale (Scorecard)", "🎯 Caccia Setup POC (Drawdown >= 20% + Cluster)"],
-            horizontal=True
-        )
+        # Filtro rapido Area Geografica + Modalità
+        top_c1, top_c2 = st.columns([1.3, 1.7])
+        with top_c1:
+            if "Area" in df_radar.columns:
+                avail_areas = [a for a in ["Italia", "Europa", "USA"] if a in df_radar["Area"].unique()]
+                for extra in sorted(df_radar["Area"].dropna().unique()):
+                    if extra not in avail_areas:
+                        avail_areas.append(extra)
+                chosen_areas = st.multiselect("Mercati (vuoto = tutti)", options=avail_areas, default=[])
+            else:
+                chosen_areas = []
+        with top_c2:
+            preset = st.radio(
+                "Modalità di filtraggio",
+                options=["🌟 Classifica Generale (Scorecard)", "🎯 Caccia Setup POC (Drawdown >= 20% + Cluster)"],
+                horizontal=True
+            )
         is_poc_hunt = preset.startswith("🎯")
 
         fc1, fc2, fc3, fc4 = st.columns(4)
@@ -2010,7 +2027,7 @@ with tab_radar:
                 min_value=-70, max_value=0,
                 value=-20 if is_poc_hunt else 0,
                 step=5,
-                help="0% = nessun filtro sul drawdown (include anche aziende sui massimi). -20% = solo titoli scesi di almeno il 20%."
+                help="0% = nessun filtro sul drawdown. -20% = solo titoli scesi di almeno il 20%."
             )
         with fc3:
             max_overhead = st.slider(
@@ -2018,7 +2035,7 @@ with tab_radar:
                 min_value=10, max_value=100,
                 value=100,
                 step=5,
-                help="100% = filtro disattivato (include big cap con volumi sopra). Valori bassi (<35%) isolano titoli con aria libera sopra."
+                help="100% = filtro disattivato. Valori bassi (<35%) isolano titoli con aria libera sopra."
             )
         with fc4:
             poc_range = st.slider(
@@ -2028,7 +2045,7 @@ with tab_radar:
                 step=2
             )
 
-        fc5, fc6, fc7 = st.columns([2, 1, 1])
+        fc5, fc6, fc7, fc8 = st.columns([1.8, 1, 1, 1])
         with fc5:
             avail_sectors = sorted(df_radar["Settore"].dropna().unique().tolist())
             chosen_sectors = st.multiselect("Filtra per Settore (vuoto = tutti)", options=avail_sectors, default=[])
@@ -2036,8 +2053,14 @@ with tab_radar:
             only_pos_croci = st.checkbox("Solo CROCI > 0%", value=False)
         with fc7:
             hide_earn_risk = st.checkbox("Escludi trimestrali < 14gg", value=False)
+        with fc8:
+            only_high_cov = st.checkbox("Solo copertura >= 4/5", value=True)
 
         dff = df_radar.copy()
+        if chosen_areas and "Area" in dff.columns:
+            dff = dff[dff["Area"].isin(chosen_areas)]
+        if only_high_cov and "Copertura" in dff.columns:
+            dff = dff[dff["Copertura"] >= 4]
         dff = dff[dff["Score Generale"] >= min_score]
         if min_dd_val < 0:
             dff = dff[dff["Drawdown 3Y (%)"] <= min_dd_val]
@@ -2055,12 +2078,12 @@ with tab_radar:
         dff = dff.sort_values("Score Generale", ascending=False).reset_index(drop=True)
         dff.insert(0, "Rank", range(1, len(dff) + 1))
 
-        st.markdown(f"**{len(dff)} titoli trovati.** Copia un ticker nella sidebar a sinistra per aprire la radiografia completa (bilanci, Reverse DCF e POC fino a 20 anni).")
+        st.markdown(f"**{len(dff)} titoli trovati.** Copia un ticker (es. `RACE.MI`, `ASML.AS`, `NVDA`) nella sidebar a sinistra per aprire la radiografia completa.")
 
         cols_show = [
-            "Rank", "Ticker", "Nome", "Settore", "Score Generale", "Setup POC",
+            "Rank", "Ticker", "Nome", "Area", "Settore", "Score Generale", "Setup POC",
             "Dist. POC (%)", "Overhead Vol (%)", "Drawdown 3Y (%)",
-            "P/E", "CROCI (%)", "Crescita Ricavi (%)", "DownVol (%)", "Market Cap (Mld)"
+            "P/E", "CROCI (%)", "Crescita Ricavi (%)", "DownVol (%)", "Market Cap (Mld)", "Valuta"
         ]
         cols_present = [c for c in cols_show if c in dff.columns]
 
@@ -2080,7 +2103,7 @@ with tab_radar:
                 "CROCI (%)": st.column_config.NumberColumn(format="%.1f%%"),
                 "Crescita Ricavi (%)": st.column_config.NumberColumn(format="%+.1f%%"),
                 "DownVol (%)": st.column_config.NumberColumn(format="%.1f%%"),
-                "Market Cap (Mld)": st.column_config.NumberColumn(format="$%.1fB"),
+                "Market Cap (Mld)": st.column_config.NumberColumn(format="%.1fB"),
             }
         )
 
@@ -2094,7 +2117,7 @@ with tab_radar:
                 text="Ticker",
                 color_continuous_scale="RdYlGn_r",
                 range_color=[10, 80],
-                hover_data=["Nome", "Settore", "Drawdown 3Y (%)", "CROCI (%)", "P/E"]
+                hover_data=[c for c in ["Nome", "Area", "Settore", "Drawdown 3Y (%)", "CROCI (%)", "P/E"] if c in dff.columns]
             )
             fig_rad.add_vrect(x0=-10, x1=10, fillcolor="rgba(46, 160, 67, 0.10)", line_width=0)
             fig_rad.update_traces(textposition="top center", marker=dict(size=11, line=dict(width=1, color="#0D1117")))
