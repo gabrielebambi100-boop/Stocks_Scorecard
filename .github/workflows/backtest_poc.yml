@@ -28,10 +28,10 @@ jobs:
           MPLBACKEND: Agg
         run: python -u backtest_poc.py
 
-      - name: Salva grafico e trade sul repository
+      - name: Salva report, grafico e trade sul repository
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add backtest_poc_results.png backtest_poc_trades.csv
-          git diff --staged --quiet || git commit -m "Risultati backtest POC"
+          git add BACKTEST_REPORT.md backtest_poc_results.png backtest_poc_trades.csv
+          git diff --staged --quiet || git commit -m "Aggiornamento report backtest POC (3 zone globale)"
           git push
