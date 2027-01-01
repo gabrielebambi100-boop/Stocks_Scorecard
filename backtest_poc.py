@@ -1,6 +1,9 @@
 import io
+import re
 import time
+import random
 import warnings
+import datetime as dt
 import requests
 import numpy as np
 import pandas as pd
@@ -12,21 +15,23 @@ warnings.filterwarnings("ignore")
 # ==========================================
 # PARAMETRI CONFIGURABILI
 # ==========================================
-USE_SP500 = False            # False = 110 leader settoriali (~2 min) | True = S&P 500 (~6 min)
-START_DATE = "2008-01-01"    # Warm-up 5Y (2008-2012) -> Test effettivo dal 2013 in poi
+MAX_US_EXTRA = 800            # Titoli USA extra (oltre ai 110 leader) campionati da NASDAQ/NYSE
+RANDOM_SEED = 42              # Seed fisso per replicabilità del campione
+START_DATE = "2008-01-01"     # Warm-up 5Y (2008-2012) -> Test effettivo 2013-2025
 END_DATE = "2026-12-31"
-SPLIT_DATE = "2020-01-01"    # Divide il campione in Periodo 1 (2013-2019) e Periodo 2 (2020-2025)
+SPLIT_DATE = "2020-01-01"     # Periodo 1 (2013-2019) vs Periodo 2 (2020-2025)
 
-DD_THRESHOLD = -0.20         # Drawdown 3Y minimo (-20%)
-POC_WINDOW_WKS = 260         # Finestra rolling POC: 5 anni (260 settimane)
-POC_BINS = 50                # Fasce di prezzo Volume Profile
-CLUSTER_BAND = 0.10          # Banda cluster POC e SMA40W (-10% / +10%)
-COOLDOWN_WKS = 26            # Settimane di pausa per ticker dopo un segnale
-COST_RT = 0.0020             # Costi transazione andata/ritorno (20 bps)
-MIN_WEEKLY_DVOL = 5_000_000  # Liquidità minima: 5M$/settimana (point-in-time)
-MIN_PRICE = 2.0              # Esclude penny stock
+DD_THRESHOLD = -0.20          # Drawdown 3Y minimo (-20%)
+POC_WINDOW_WKS = 260          # Finestra rolling POC: 5 anni (260 settimane)
+POC_BINS = 50                 # Fasce di prezzo Volume Profile
+CLUSTER_BAND = 0.10           # Banda Cluster POC (-10% / +10%)
+COOLDOWN_WKS = 26             # Pausa di 26 settimane per ticker dopo ogni segnale
+COST_RT = 0.0020              # Costi transazione andata/ritorno (20 bps)
+MIN_WEEKLY_DVOL_USD = 1_000_000  # Liquidità minima: 1M$/settimana (include Small Cap liquide)
+MIN_PRICE_USD = 1.5           # Esclude penny stock
 
 HORIZONS = {"3M": 13, "6M": 26, "12M": 52}
+ZONES_ORDER = ["Sopra POC (>+10%)", "Cluster POC (-10%/+10%)", "Sotto POC (<-10%)"]
 
 US_LEADERS = [
     "AAPL", "MSFT", "NVDA", "AVGO", "ORCL", "CRM", "AMD", "ADBE", "CSCO", "QCOM",
@@ -42,67 +47,196 @@ US_LEADERS = [
     "LIN", "SHW", "FCX", "ECL", "APD", "NEM", "DOW", "NUE", "DD", "PPG",
 ]
 
+ITALY_BASE = [
+    "A2A.MI", "AMP.MI", "AZM.MI", "BAMI.MI", "BMPS.MI", "BPE.MI", "BPSO.MI", "BZU.MI",
+    "CPR.MI", "DIA.MI", "ENEL.MI", "ENI.MI", "ERG.MI", "FBK.MI", "G.MI", "HER.MI",
+    "INW.MI", "IP.MI", "ISP.MI", "IVG.MI", "LDO.MI", "MB.MI", "MONC.MI", "NEXI.MI",
+    "PIRC.MI", "PRY.MI", "PST.MI", "RACE.MI", "REC.MI", "SPM.MI", "SRG.MI", "STLAM.MI",
+    "STMMI.MI", "TEN.MI", "TIT.MI", "TRN.MI", "UCG.MI", "UNI.MI", "BC.MI",
+    "ACE.MI", "ANIM.MI", "BGN.MI", "BRE.MI", "CEM.MI", "CE.MI", "CRL.MI",
+    "DAN.MI", "DLG.MI", "ELN.MI", "ENAV.MI", "FF.MI", "IF.MI", "IG.MI", "IRE.MI",
+    "MAIRE.MI", "MARR.MI", "MOL.MI", "PIA.MI", "REY.MI", "RWAY.MI",
+    "SFER.MI", "SES.MI", "SL.MI", "SOL.MI", "TGYM.MI", "TIP.MI", "ZV.MI",
+]
+
+EUROPE_BASE = [
+    "SAP.DE", "SIE.DE", "ALV.DE", "DTE.DE", "AIR.DE", "MUV2.DE", "MBG.DE", "BMW.DE",
+    "IFX.DE", "ADS.DE", "BAS.DE", "DHL.DE", "DB1.DE", "DBK.DE", "RHM.DE", "ENR.DE",
+    "EOAN.DE", "HEN3.DE", "BEI.DE", "MRK.DE", "MTX.DE", "SHL.DE", "SY1.DE", "VOW3.DE",
+    "FRE.DE", "HEI.DE", "CBK.DE", "HNR1.DE", "VNA.DE",
+    "MC.PA", "OR.PA", "RMS.PA", "TTE.PA", "SAN.PA", "SU.PA", "AI.PA", "SAF.PA",
+    "EL.PA", "BNP.PA", "CS.PA", "DG.PA", "SGO.PA", "DSY.PA", "BN.PA", "CAP.PA",
+    "ACA.PA", "LR.PA", "ML.PA", "ORA.PA", "PUB.PA", "RI.PA", "KER.PA", "VIE.PA",
+    "HO.PA", "GLE.PA", "ENGI.PA", "AC.PA", "EDEN.PA", "RNO.PA",
+    "ASML.AS", "ADYEN.AS", "INGA.AS", "UNA.AS", "HEIA.AS", "AD.AS", "WKL.AS",
+    "PRX.AS", "ASM.AS", "BESI.AS", "KPN.AS", "NN.AS", "ABI.BR", "UCB.BR", "KBC.BR",
+    "ITX.MC", "IBE.MC", "SAN.MC", "BBVA.MC", "AMS.MC", "FER.MC", "AENA.MC",
+    "CLNX.MC", "REP.MC", "TEF.MC", "CABK.MC", "ACS.MC", "ELE.MC", "NTGY.MC",
+    "NESN.SW", "NOVN.SW", "ROG.SW", "UBSG.SW", "ABBN.SW", "ZURN.SW", "CFR.SW",
+    "SIKA.SW", "HOLN.SW", "LONN.SW", "GIVN.SW", "SREN.SW", "PGHN.SW",
+    "SCMN.SW", "GEBN.SW", "SLHN.SW", "LOGN.SW", "SGSN.SW", "KNEBV.HE",
+    "AZN.L", "SHEL.L", "HSBA.L", "ULVR.L", "REL.L", "BP.L", "GSK.L", "RIO.L",
+    "DGE.L", "LSEG.L", "BA.L", "BATS.L", "NG.L", "CPG.L", "EXPN.L", "GLEN.L",
+    "BARC.L", "LLOY.L", "NWG.L", "RR.L", "III.L", "AHT.L", "SSE.L",
+    "NOVO-B.CO", "DSV.CO", "VWS.CO", "CARL-B.CO", "COLO-B.CO",
+    "ATCO-A.ST", "INVE-B.ST", "VOLV-B.ST", "ASSA-B.ST", "SAND.ST", "ERIC-B.ST",
+    "HM-B.ST", "SEB-A.ST", "NDA-FI.HE", "NOKIA.HE", "EQNR.OL", "DNB.OL",
+]
+
+SUFFIX_TO_CUR = {
+    ".MI": "EUR", ".DE": "EUR", ".PA": "EUR", ".AS": "EUR", ".MC": "EUR",
+    ".BR": "EUR", ".HE": "EUR", ".SW": "CHF", ".L": "GBp", ".ST": "SEK",
+    ".CO": "DKK", ".OL": "NOK",
+}
+
+FX_TO_USD = {"USD": 1.0, "EUR": 1.08, "GBP": 1.27, "GBp": 0.0127, "CHF": 1.12, "SEK": 0.095, "DKK": 0.145, "NOK": 0.092}
+
 
 # ==========================================
-# UNIVERSO E DOWNLOAD DATI
+# RACCOLTA UNIVERSO GLOBALE
 # ==========================================
-def get_universe():
-    if not USE_SP500:
-        return sorted(set(US_LEADERS))
+def guess_fx_to_usd(tk):
+    for suf, cur in SUFFIX_TO_CUR.items():
+        if tk.endswith(suf):
+            return FX_TO_USD.get(cur, 1.0)
+    return 1.0
+
+
+def scrape_wiki_index(url, suffix, col_hints=("Ticker", "Symbol", "EPIC")):
+    found = set()
+    headers = {"User-Agent": "Mozilla/5.0"}
     try:
-        headers = {"User-Agent": "Mozilla/5.0"}
-        r = requests.get("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", headers=headers, timeout=20)
-        tbl = pd.read_html(io.StringIO(r.text))[0]
-        tickers = [str(s).replace(".", "-").strip().upper() for s in tbl["Symbol"].dropna()]
-        return sorted(set(tickers))
-    except Exception as e:
-        print(f"Avviso Wikipedia S&P 500 ({e}): uso i 110 leader.")
-        return sorted(set(US_LEADERS))
+        r = requests.get(url, headers=headers, timeout=20)
+        tables = pd.read_html(io.StringIO(r.text))
+        for tbl in tables:
+            cols = [str(c) for c in tbl.columns]
+            target_col = None
+            for h in col_hints:
+                for c in cols:
+                    if h.lower() in c.lower():
+                        target_col = c
+                        break
+                if target_col:
+                    break
+            if target_col is None or len(tbl) < 15:
+                continue
+
+            for val in tbl[target_col].dropna().astype(str):
+                s = re.sub(r"\[.*?\]", "", val).strip().upper().split()[0]
+                if not s or len(s) > 12:
+                    continue
+                if suffix and not s.endswith(suffix):
+                    s = s.rstrip(".").replace(".", "-")
+                    s = f"{s}{suffix}"
+                if re.match(r"^[A-Z0-9\-]+(\.[A-Z]{1,3})?$", s):
+                    found.add(s)
+            if len(found) >= 15:
+                break
+    except Exception:
+        pass
+    return found
 
 
-def download_weekly_data(tickers):
-    print(f"Download dati settimanali ({START_DATE} -> {END_DATE}) per {len(tickers)} titoli + SPY...")
-    all_tks = sorted(set(tickers + ["SPY"]))
+def build_global_universe():
+    """Costruisce mappa {ticker: area} con USA (Big/Mid/Small) + Europa/Italia."""
+    universe_map = {}
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    # 1. USA: 110 leader + campione stratificato deterministico da NASDAQ/NYSE
+    us_pool = set()
+    for url, sym_col in [
+        ("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt", "Symbol"),
+        ("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt", "ACT Symbol"),
+    ]:
+        try:
+            r = requests.get(url, headers=headers, timeout=20)
+            df = pd.read_csv(io.StringIO(r.text), sep="|")
+            df = df[(df["Test Issue"] == "N") & (df["ETF"] == "N")]
+            col = sym_col if sym_col in df.columns else df.columns[0]
+            for sym in df[col].dropna().astype(str):
+                s = sym.strip().upper()
+                if s.isalpha() and 1 <= len(s) <= 4:
+                    us_pool.add(s)
+        except Exception as e:
+            print(f"Avviso lista USA ({url}): {e}")
+
+    extra_candidates = sorted(us_pool - set(US_LEADERS))
+    rng = random.Random(RANDOM_SEED)
+    sampled_us = rng.sample(extra_candidates, min(MAX_US_EXTRA, len(extra_candidates))) if extra_candidates else []
+    for tk in set(US_LEADERS) | set(sampled_us):
+        universe_map[tk] = "USA"
+
+    # 2. Europa e Italia
+    eu_set = set(ITALY_BASE) | set(EUROPE_BASE)
+    wiki_sources = [
+        ("https://en.wikipedia.org/wiki/FTSE_MIB", ".MI"),
+        ("https://en.wikipedia.org/wiki/DAX", ".DE"),
+        ("https://en.wikipedia.org/wiki/CAC_40", ".PA"),
+        ("https://en.wikipedia.org/wiki/AEX_index", ".AS"),
+        ("https://en.wikipedia.org/wiki/IBEX_35", ".MC"),
+        ("https://en.wikipedia.org/wiki/FTSE_100_Index", ".L"),
+        ("https://en.wikipedia.org/wiki/Swiss_Market_Index", ".SW"),
+    ]
+    for url, suf in wiki_sources:
+        eu_set.update(scrape_wiki_index(url, suf))
+
+    for tk in eu_set:
+        universe_map[tk] = "Europa/Italia"
+
+    counts = pd.Series(list(universe_map.values())).value_counts().to_dict()
+    print(f"Universo iniziale: {len(universe_map)} ticker -> {counts}")
+    return universe_map
+
+
+def download_weekly_data(universe_map):
+    benchmarks = ["SPY", "EXSA.DE"]
+    all_tks = sorted(set(universe_map.keys()) | set(benchmarks))
+    print(f"Download storico settimanale ({START_DATE} -> {END_DATE}) per {len(all_tks)} simboli...")
+
     data_map = {}
-    batch_size = 80
-
+    batch_size = 100
     for i in range(0, len(all_tks), batch_size):
         batch = all_tks[i : i + batch_size]
-        raw = yf.download(
-            batch,
-            start=START_DATE,
-            end=END_DATE,
-            interval="1wk",
-            auto_adjust=False,
-            group_by="ticker",
-            threads=True,
-            progress=False,
-        )
+        try:
+            raw = yf.download(
+                batch,
+                start=START_DATE,
+                end=END_DATE,
+                interval="1wk",
+                auto_adjust=False,
+                group_by="ticker",
+                threads=True,
+                progress=False,
+            )
+        except Exception:
+            continue
         if raw is None or raw.empty:
             continue
 
         for tk in batch:
             try:
                 df = raw[tk].copy() if isinstance(raw.columns, pd.MultiIndex) else raw.copy()
-                req_cols = ["Open", "High", "Low", "Close", "Adj Close", "Volume"]
-                if not all(c in df.columns for c in req_cols):
+                req = ["Open", "High", "Low", "Close", "Adj Close", "Volume"]
+                if not all(c in df.columns for c in req):
                     continue
-                df = df[req_cols].dropna()
-                df = df[(df["Close"] > 0) & (df["Open"] > 0) & (df["Volume"] > 0)]
+                df = df[req].dropna()
+                df = df[(df["Close"] > 0) & (df["Open"] > 0) & (df["Adj Close"] > 0) & (df["Volume"] > 0)]
                 if df.index.tz is not None:
                     df.index = df.index.tz_localize(None)
                 if len(df) >= POC_WINDOW_WKS + 60:
                     data_map[tk] = df
             except Exception:
                 continue
-        time.sleep(0.4)
+        time.sleep(0.35)
 
-    print(f"Serie storiche valide scaricate: {len(data_map) - (1 if 'SPY' in data_map else 0)} titoli.")
+    valid_stocks = [t for t in data_map.keys() if t not in benchmarks]
+    area_cnt = pd.Series([universe_map[t] for t in valid_stocks]).value_counts().to_dict()
+    print(f"Serie storiche valide (min 6+ anni): {len(valid_stocks)} titoli -> {area_cnt}")
     return data_map
 
 
 # ==========================================
-# CALCOLO POC POINT-IN-TIME (SOLO FINESTRA PASSATA)
+# CALCOLO POC POINT-IN-TIME
 # ==========================================
 def compute_poc_pit(highs, lows, closes, vols, n_bins=POC_BINS):
     p_min = float(lows.min())
@@ -132,28 +266,35 @@ def compute_poc_pit(highs, lows, closes, vols, n_bins=POC_BINS):
 
 
 # ==========================================
-# MOTORE EVENT STUDY
+# EVENT STUDY: 1 EVENTO (DD <= -20%), 3 ZONE POC
 # ==========================================
-def run_event_study(data_map):
+def run_event_study(data_map, universe_map):
     if "SPY" not in data_map:
-        raise RuntimeError("Benchmark SPY non scaricato.")
-    spy_df = data_map["SPY"]
-    spy_adj_factor = spy_df["Adj Close"] / spy_df["Close"]
-    spy_open_tr = spy_df["Open"] * spy_adj_factor
-    spy_close_tr = spy_df["Adj Close"]
+        raise RuntimeError("Benchmark SPY mancante.")
 
-    variants = ["A0", "B0", "A1", "B1", "C1"]
+    bench_prep = {}
+    for b_tk in ["SPY", "EXSA.DE"]:
+        if b_tk in data_map:
+            bdf = data_map[b_tk]
+            bfac = bdf["Adj Close"] / bdf["Close"]
+            bench_prep[b_tk] = {
+                "open_tr": bdf["Open"] * bfac,
+                "close_tr": bdf["Adj Close"],
+            }
+
     events = []
+    tickers = [t for t in data_map.keys() if t in universe_map]
 
-    tickers = [t for t in data_map.keys() if t != "SPY"]
     for tk in tickers:
         df = data_map[tk]
+        area = universe_map[tk]
+        b_tk = "SPY" if (area == "USA" or "EXSA.DE" not in bench_prep) else "EXSA.DE"
+        fx_usd = guess_fx_to_usd(tk)
+
         n = len(df)
         dates = df.index
-
-        # Allineamento benchmark sulle date del titolo
-        spy_ent = spy_open_tr.reindex(dates).ffill().values
-        spy_ext = spy_close_tr.reindex(dates).ffill().values
+        b_ent = bench_prep[b_tk]["open_tr"].reindex(dates).ffill().values
+        b_ext = bench_prep[b_tk]["close_tr"].reindex(dates).ffill().values
 
         opens = df["Open"].values
         highs = df["High"].values
@@ -166,103 +307,99 @@ def run_event_study(data_map):
         open_tr = opens * adj_factor
         low_tr = lows * adj_factor
 
-        # Indicatori rolling (strictly point-in-time)
         s_close = pd.Series(closes)
         roll_max_3y = s_close.rolling(156, min_periods=104).max().values
         dd_3y = closes / roll_max_3y - 1.0
-        sma30 = s_close.rolling(30).mean().values
-        sma40 = s_close.rolling(40).mean().values
-        med_dvol = pd.Series(closes * vols).rolling(26).median().values
+        med_dvol_usd = pd.Series(closes * vols * fx_usd).rolling(26).median().values
 
-        last_sig = {v: -999 for v in variants}
+        last_sig = -999
 
-        # Loop fino a n - 54 per avere almeno 52 settimane di forward return dopo ingresso a t+1
         for t in range(POC_WINDOW_WKS, n - 54):
-            if np.isnan(dd_3y[t]) or np.isnan(sma40[t]) or np.isnan(med_dvol[t]):
+            if t - last_sig < COOLDOWN_WKS:
+                continue
+            if np.isnan(dd_3y[t]) or np.isnan(med_dvol_usd[t]):
                 continue
             if dd_3y[t] > DD_THRESHOLD:
                 continue
-            if closes[t] < MIN_PRICE or med_dvol[t] < MIN_WEEKLY_DVOL:
+            if (closes[t] * fx_usd) < MIN_PRICE_USD or med_dvol_usd[t] < MIN_WEEKLY_DVOL_USD:
                 continue
 
-            # Trigger: recupero della SMA 30 settimane (crossover al rialzo)
-            trigger = (closes[t] > sma30[t]) and (closes[t - 1] <= sma30[t - 1])
-
-            # Controllo SMA 40W (proxy 200 giorni)
-            dist_sma40 = (closes[t] - sma40[t]) / sma40[t]
-            in_sma40_band = (-CLUSTER_BAND <= dist_sma40 <= CLUSTER_BAND)
-
-            # Calcola il POC solo se almeno una variante con POC è fuori cooldown
-            need_poc = (t - last_sig["B0"] >= COOLDOWN_WKS) or (trigger and (t - last_sig["B1"] >= COOLDOWN_WKS))
-            in_poc_cluster = False
-            if need_poc:
-                poc_p = compute_poc_pit(
-                    highs[t - POC_WINDOW_WKS + 1 : t + 1],
-                    lows[t - POC_WINDOW_WKS + 1 : t + 1],
-                    closes[t - POC_WINDOW_WKS + 1 : t + 1],
-                    vols[t - POC_WINDOW_WKS + 1 : t + 1],
-                )
-                if poc_p is not None and poc_p > 0:
-                    dist_poc = (closes[t] - poc_p) / poc_p
-                    in_poc_cluster = (-CLUSTER_BAND <= dist_poc <= CLUSTER_BAND)
-
-            # Verifica accensione delle 5 varianti
-            fired = []
-            if t - last_sig["A0"] >= COOLDOWN_WKS:
-                fired.append("A0")
-            if in_poc_cluster and (t - last_sig["B0"] >= COOLDOWN_WKS):
-                fired.append("B0")
-            if trigger and (t - last_sig["A1"] >= COOLDOWN_WKS):
-                fired.append("A1")
-            if trigger and in_poc_cluster and (t - last_sig["B1"] >= COOLDOWN_WKS):
-                fired.append("B1")
-            if trigger and in_sma40_band and (t - last_sig["C1"] >= COOLDOWN_WKS):
-                fired.append("C1")
-
-            if not fired:
+            poc_p = compute_poc_pit(
+                highs[t - POC_WINDOW_WKS + 1 : t + 1],
+                lows[t - POC_WINDOW_WKS + 1 : t + 1],
+                closes[t - POC_WINDOW_WKS + 1 : t + 1],
+                vols[t - POC_WINDOW_WKS + 1 : t + 1],
+            )
+            if poc_p is None or poc_p <= 0:
                 continue
 
-            # Ingresso a t+1 Open (Total Return)
+            dist_poc = (closes[t] - poc_p) / poc_p
+            if dist_poc > CLUSTER_BAND:
+                zone = "Sopra POC (>+10%)"
+            elif dist_poc >= -CLUSTER_BAND:
+                zone = "Cluster POC (-10%/+10%)"
+            else:
+                zone = "Sotto POC (<-10%)"
+
             ent_idx = t + 1
             entry_p = open_tr[ent_idx]
-            spy_entry = spy_ent[ent_idx]
-            if entry_p <= 0 or spy_entry <= 0 or np.isnan(spy_entry):
+            bench_entry = b_ent[ent_idx]
+            if entry_p <= 0 or bench_entry <= 0 or np.isnan(bench_entry):
                 continue
 
-            # Rendimenti netti ed excess return a 3M, 6M, 12M
-            rec_base = {
+            # Controllo anti-glitch su split/dati corrotti di Yahoo
+            ret_12m_raw = adj_closes[ent_idx + 52] / entry_p - 1.0
+            if ret_12m_raw > 6.0 or ret_12m_raw < -0.99:
+                continue
+
+            rec = {
                 "Ticker": tk,
+                "Area": area,
+                "Benchmark": b_tk,
                 "Date": dates[t],
+                "Year": int(dates[t].year),
                 "Month": dates[t].strftime("%Y-%m"),
                 "Period": "2013-2019" if dates[t] < pd.Timestamp(SPLIT_DATE) else "2020-2025",
-                "DD_3Y": dd_3y[t] * 100.0,
+                "Zone": zone,
+                "Dist_POC_Pct": round(dist_poc * 100.0, 1),
+                "DD_3Y_Pct": round(dd_3y[t] * 100.0, 1),
+                "Med_DVol_USD": float(med_dvol_usd[t]),
             }
 
             for lbl, h in HORIZONS.items():
                 exit_idx = ent_idx + h
                 stk_ret = (adj_closes[exit_idx] / entry_p - 1.0) - COST_RT
-                spy_ret = spy_ext[exit_idx] / spy_entry - 1.0
-                rec_base[f"Ret_{lbl}"] = stk_ret * 100.0
-                rec_base[f"ExRet_{lbl}"] = (stk_ret - spy_ret) * 100.0
+                b_ret = b_ext[exit_idx] / bench_entry - 1.0
+                rec[f"Ret_{lbl}"] = stk_ret * 100.0
+                rec[f"ExRet_{lbl}"] = (stk_ret - b_ret) * 100.0
 
-            # Max Adverse Excursion (peggior drawdown nei 6 mesi successivi all'ingresso)
             min_low_6m = float(np.min(low_tr[ent_idx : ent_idx + 26]))
-            rec_base["MAE_6M"] = min(0.0, (min_low_6m / entry_p - 1.0) * 100.0)
+            rec["MAE_6M"] = min(0.0, (min_low_6m / entry_p - 1.0) * 100.0)
 
-            for v in fired:
-                last_sig[v] = t
-                row = rec_base.copy()
-                row["Variant"] = v
-                events.append(row)
+            last_sig = t
+            events.append(rec)
 
-    return pd.DataFrame(events)
+    df_ev = pd.DataFrame(events)
+    if df_ev.empty:
+        return df_ev
+
+    # Classificazione Big / Mid / Small point-in-time per Area e Anno (zero look-ahead)
+    def assign_tier(s):
+        if len(s) < 9:
+            return pd.Series(["Mid"] * len(s), index=s.index)
+        try:
+            return pd.qcut(s.rank(method="first"), 3, labels=["Small", "Mid", "Big"])
+        except Exception:
+            return pd.Series(["Mid"] * len(s), index=s.index)
+
+    df_ev["Size_Tier"] = df_ev.groupby(["Area", "Year"])["Med_DVol_USD"].transform(assign_tier)
+    return df_ev
 
 
 # ==========================================
-# STATISTICHE CLUSTERIZZATE PER MESE & REPORT
+# STATISTICHE, REPORT MARKDOWN & GRAFICO
 # ==========================================
 def monthly_tstat(df_sub, col):
-    """Calcola media e t-stat aggregando prima per mese di segnale (corregge il clustering temporale)."""
     m_means = df_sub.groupby("Month")[col].mean().dropna()
     if len(m_means) < 5:
         return np.nan
@@ -270,137 +407,239 @@ def monthly_tstat(df_sub, col):
     return float(m_means.mean() / se) if se > 0 else np.nan
 
 
-def summarize_table(df, title):
-    order = ["A0", "B0", "A1", "B1", "C1"]
-    desc = {
-        "A0": "Solo Drawdown <= -20%",
-        "B0": "Drawdown + Cluster POC",
-        "A1": "Drawdown + Trigger SMA30W",
-        "B1": "Drawdown + POC + Trigger",
-        "C1": "Drawdown + SMA40W + Trigger",
-    }
+def paired_spread_stats(df, zone_a, zone_b, col="ExRet_6M"):
+    """Differenza mensile accoppiata (Zone A - Zone B) e relativo t-stat."""
+    ma = df[df["Zone"] == zone_a].groupby("Month")[col].mean()
+    mb = df[df["Zone"] == zone_b].groupby("Month")[col].mean()
+    common = ma.index.intersection(mb.index)
+    if len(common) < 6:
+        return np.nan, np.nan, len(common)
+    diff = ma.loc[common] - mb.loc[common]
+    se = diff.std(ddof=1) / np.sqrt(len(diff))
+    t_val = float(diff.mean() / se) if se > 0 else np.nan
+    return float(diff.mean()), t_val, len(common)
+
+
+def build_summary_df(df):
     rows = []
-    for v in order:
-        sub = df[df["Variant"] == v]
+    for z in ZONES_ORDER:
+        sub = df[df["Zone"] == z]
         if sub.empty:
             continue
-        wins = sub[sub["ExRet_6M"] > 0]["ExRet_6M"]
-        losses = sub[sub["ExRet_6M"] <= 0]["ExRet_6M"]
-        payoff = (wins.mean() / abs(losses.mean())) if (len(wins) > 0 and len(losses) > 0 and losses.mean() != 0) else np.nan
-
         rows.append({
-            "Var": v,
-            "Regola": desc[v],
-            "N_Trade": len(sub),
-            "ExRet_3M%": round(sub["ExRet_3M"].mean(), 2),
-            "ExRet_6M%": round(sub["ExRet_6M"].mean(), 2),
-            "tStat_6M": round(monthly_tstat(sub, "ExRet_6M"), 2),
-            "ExRet_12M%": round(sub["ExRet_12M"].mean(), 2),
-            "WinRate_6M%": round((sub["ExRet_6M"] > 0).mean() * 100.0, 1),
-            "Payoff_6M": round(payoff, 2) if pd.notna(payoff) else np.nan,
-            "MAE_Med%": round(sub["MAE_6M"].median(), 1),
-            "MAE_P05%": round(sub["MAE_6M"].quantile(0.05), 1),
+            "Zona POC": z,
+            "N Trade": len(sub),
+            "ExRet 3M": f"{sub['ExRet_3M'].mean():+.2f}%",
+            "ExRet 6M": f"{sub['ExRet_6M'].mean():+.2f}%",
+            "t-stat 6M": f"{monthly_tstat(sub, 'ExRet_6M'):.2f}",
+            "ExRet 12M": f"{sub['ExRet_12M'].mean():+.2f}%",
+            "WinRate 6M": f"{(sub['ExRet_6M'] > 0).mean() * 100.0:.1f}%",
+            "MAE Med 6M": f"{sub['MAE_6M'].median():.1f}%",
+            "MAE P05 6M": f"{sub['MAE_6M'].quantile(0.05):.1f}%",
         })
-
-    res_df = pd.DataFrame(rows)
-    print("\n" + "=" * 115)
-    print(f" {title}")
-    print("=" * 115)
-    print(res_df.to_string(index=False))
-    return res_df
+    return pd.DataFrame(rows)
 
 
-def print_verdict(df_full, df_p2):
-    print("\n" + "=" * 115)
-    print(" VERDETTO TESTA-A-TESTA (B1 vs A1 e B1 vs C1)")
-    print("=" * 115)
-
-    for label, sub in [("CAMPIONE INTERO (2013-2025)", df_full), ("OUT-OF-SAMPLE RECENTE (2020-2025)", df_p2)]:
-        b1 = sub[sub["Variant"] == "B1"]
-        a1 = sub[sub["Variant"] == "A1"]
-        c1 = sub[sub["Variant"] == "C1"]
-        if b1.empty or a1.empty or c1.empty:
-            continue
-
-        d_ex6_a1 = b1["ExRet_6M"].mean() - a1["ExRet_6M"].mean()
-        d_ex6_c1 = b1["ExRet_6M"].mean() - c1["ExRet_6M"].mean()
-        d_mae_a1 = b1["MAE_6M"].median() - a1["MAE_6M"].median()   # Positivo = B1 perde MENO di A1
-        d_p05_a1 = b1["MAE_6M"].quantile(0.05) - a1["MAE_6M"].quantile(0.05)
-
-        print(f"\n[{label}]")
-        print(f"  Delta Excess Return 6M  -> B1 vs A1: {d_ex6_a1:+.2f}%  |  B1 vs C1 (SMA200): {d_ex6_c1:+.2f}%")
-        print(f"  Delta MAE Mediano 6M    -> B1 vs A1: {d_mae_a1:+.2f}%  |  Coda 5% peggiore:  {d_p05_a1:+.2f}%  (>0 = POC protegge di più)")
-
-    # Criterio decisionale ex-ante su Out-of-Sample 2020-2025
-    b1_o = df_p2[df_p2["Variant"] == "B1"]
-    a1_o = df_p2[df_p2["Variant"] == "A1"]
-    c1_o = df_p2[df_p2["Variant"] == "C1"]
-    if not b1_o.empty and not a1_o.empty and not c1_o.empty:
-        beats_ret = (b1_o["ExRet_6M"].mean() > a1_o["ExRet_6M"].mean() + 0.5) and (b1_o["ExRet_6M"].mean() > c1_o["ExRet_6M"].mean() + 0.5)
-        cuts_mae = (b1_o["MAE_6M"].median() > a1_o["MAE_6M"].median() + 1.0) or (b1_o["MAE_6M"].quantile(0.05) > a1_o["MAE_6M"].quantile(0.05) + 2.0)
-
-        print("\n>>> CONCLUSIONE OPERATIVA EX-ANTE:")
-        if beats_ret:
-            print("    PROMOSSO: B1 batte sia A1 sia C1 sull'Excess Return out-of-sample. Il POC merita il 20% nello score.")
-        elif cuts_mae:
-            print("    FILTRO DI RISCHIO: B1 non batte nettamente i rendimenti, ma riduce il drawdown post-ingresso (MAE). Ridurre il peso al 10% o usarlo come flag.")
-        else:
-            print("    SCARTATO DALLO SCORE: B1 non batte né A1 né la semplice SMA200 (C1). Tenerlo solo come riferimento visivo su TradingView.")
-
-    print("\nNOTA METODOLOGICA: i dati Yahoo Finance soffrono di survivorship bias (mancano i titoli falliti/delistati).")
-    print("Usa quindi i rendimenti assoluti con cautela e guarda soprattutto i DIFFERENZIALI (B1 - A1 e B1 - C1).")
+def df_to_md(df):
+    if df.empty:
+        return "_Nessun dato sufficiente._"
+    headers = list(df.columns)
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join([":---"] + [":---:"] * (len(headers) - 1)) + " |",
+    ]
+    for _, row in df.iterrows():
+        lines.append("| " + " | ".join(str(row[h]) for h in headers) + " |")
+    return "\n".join(lines)
 
 
-def save_chart(df_full):
-    order = ["A0", "B0", "A1", "B1", "C1"]
-    ex6 = [df_full[df_full["Variant"] == v]["ExRet_6M"].mean() for v in order]
-    mae = [df_full[df_full["Variant"] == v]["MAE_6M"].median() for v in order]
-    colors = ["#6E7681", "#58A6FF", "#D29922", "#2EA043", "#A371F7"]
+def save_4panel_chart(df):
+    short_lbl = ["Sopra POC\n(>+10%)", "Cluster POC\n(-10%/+10%)", "Sotto POC\n(<-10%)"]
+    colors = ["#58A6FF", "#2EA043", "#F85149"]
 
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4.8))
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.0))
     fig.patch.set_facecolor("#0D1117")
-    for ax in axes:
+    for ax in axes.flat:
         ax.set_facecolor("#161B22")
-        ax.tick_params(colors="#E6EDF3")
+        ax.tick_params(colors="#E6EDF3", labelsize=9.5)
         ax.spines["bottom"].set_color("#30363D")
         ax.spines["left"].set_color("#30363D")
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
+        ax.axhline(0, color="#8B949E", linestyle="--", linewidth=0.9)
 
-    axes[0].bar(order, ex6, color=colors)
-    axes[0].axhline(0, color="#8B949E", linestyle="--", linewidth=1)
-    axes[0].set_title("Excess Return Medio 6M vs SPY (%)", color="#E6EDF3", fontweight="bold")
+    def annotate_bars(ax, bars, fmt="{:+.1f}%"):
+        for b in bars:
+            h = b.get_height()
+            if np.isnan(h):
+                continue
+            va = "bottom" if h >= 0 else "top"
+            offset = 0.25 if h >= 0 else -0.35
+            ax.text(
+                b.get_x() + b.get_width() / 2.0, h + offset,
+                fmt.format(h), ha="center", va=va,
+                color="#E6EDF3", fontsize=9, fontweight="bold"
+            )
 
-    axes[1].bar(order, mae, color=colors)
-    axes[1].axhline(0, color="#8B949E", linestyle="--", linewidth=1)
-    axes[1].set_title("MAE Mediano 6M (Peggior Drawdown Post-Ingresso %)", color="#E6EDF3", fontweight="bold")
+    # Pannello 1: Excess Return Medio 6M e 12M
+    x = np.arange(3)
+    w = 0.35
+    ex6 = [df[df["Zone"] == z]["ExRet_6M"].mean() for z in ZONES_ORDER]
+    ex12 = [df[df["Zone"] == z]["ExRet_12M"].mean() for z in ZONES_ORDER]
+    b1 = axes[0, 0].bar(x - w / 2, ex6, width=w, color="#2EA043", label="6 Mesi")
+    b2 = axes[0, 0].bar(x + w / 2, ex12, width=w, color="#58A6FF", label="12 Mesi")
+    annotate_bars(axes[0, 0], b1)
+    annotate_bars(axes[0, 0], b2)
+    axes[0, 0].set_xticks(x)
+    axes[0, 0].set_xticklabels(short_lbl)
+    axes[0, 0].set_title("1. Excess Return Medio vs Benchmark (%)", color="#E6EDF3", fontweight="bold")
+    axes[0, 0].legend(facecolor="#161B22", edgecolor="#30363D", labelcolor="#E6EDF3")
 
-    plt.tight_layout()
+    # Pannello 2: Protezione Rischio (MAE Mediano e Peggior 5%)
+    mae_med = [df[df["Zone"] == z]["MAE_6M"].median() for z in ZONES_ORDER]
+    mae_p05 = [df[df["Zone"] == z]["MAE_6M"].quantile(0.05) for z in ZONES_ORDER]
+    b3 = axes[0, 1].bar(x - w / 2, mae_med, width=w, color="#D29922", label="MAE Mediano")
+    b4 = axes[0, 1].bar(x + w / 2, mae_p05, width=w, color="#F85149", label="Coda Peggior 5%")
+    annotate_bars(axes[0, 1], b3, fmt="{:.1f}%")
+    annotate_bars(axes[0, 1], b4, fmt="{:.1f}%")
+    axes[0, 1].set_xticks(x)
+    axes[0, 1].set_xticklabels(short_lbl)
+    axes[0, 1].set_title("2. Rischio Post-Ingresso a 6M (MAE %)", color="#E6EDF3", fontweight="bold")
+    axes[0, 1].legend(facecolor="#161B22", edgecolor="#30363D", labelcolor="#E6EDF3")
+
+    # Pannello 3: Stabilità nel tempo (2013-2019 vs 2020-2025)
+    p1 = [df[(df["Zone"] == z) & (df["Period"] == "2013-2019")]["ExRet_6M"].mean() for z in ZONES_ORDER]
+    p2 = [df[(df["Zone"] == z) & (df["Period"] == "2020-2025")]["ExRet_6M"].mean() for z in ZONES_ORDER]
+    b5 = axes[1, 0].bar(x - w / 2, p1, width=w, color="#8B949E", label="2013-2019")
+    b6 = axes[1, 0].bar(x + w / 2, p2, width=w, color="#A371F7", label="2020-2025")
+    annotate_bars(axes[1, 0], b5)
+    annotate_bars(axes[1, 0], b6)
+    axes[1, 0].set_xticks(x)
+    axes[1, 0].set_xticklabels(short_lbl)
+    axes[1, 0].set_title("3. Stabilità Excess Return 6M: Prima vs Dopo 2020", color="#E6EDF3", fontweight="bold")
+    axes[1, 0].legend(facecolor="#161B22", edgecolor="#30363D", labelcolor="#E6EDF3")
+
+    # Pannello 4: USA vs Europa/Italia
+    u_ex = [df[(df["Zone"] == z) & (df["Area"] == "USA")]["ExRet_6M"].mean() for z in ZONES_ORDER]
+    e_ex = [df[(df["Zone"] == z) & (df["Area"] == "Europa/Italia")]["ExRet_6M"].mean() for z in ZONES_ORDER]
+    b7 = axes[1, 1].bar(x - w / 2, u_ex, width=w, color="#58A6FF", label="USA (vs SPY)")
+    b8 = axes[1, 1].bar(x + w / 2, e_ex, width=w, color="#F0883E", label="Europa/Italia (vs EXSA.DE)")
+    annotate_bars(axes[1, 1], b7)
+    annotate_bars(axes[1, 1], b8)
+    axes[1, 1].set_xticks(x)
+    axes[1, 1].set_xticklabels(short_lbl)
+    axes[1, 1].set_title("4. Excess Return 6M per Area Geografica (%)", color="#E6EDF3", fontweight="bold")
+    axes[1, 1].legend(facecolor="#161B22", edgecolor="#30363D", labelcolor="#E6EDF3")
+
+    plt.tight_layout(pad=2.0)
     plt.savefig("backtest_poc_results.png", dpi=150, facecolor=fig.get_facecolor())
-    print("\nGrafico salvato in: backtest_poc_results.png")
+    print("Grafico salvato in: backtest_poc_results.png")
+
+
+def generate_markdown_report(df):
+    today = dt.date.today().strftime("%Y-%m-%d")
+    n_tickers = df["Ticker"].nunique()
+    area_counts = df.groupby("Area")["Ticker"].nunique().to_dict()
+    area_txt = ", ".join(f"{k}: {v} titoli" for k, v in area_counts.items())
+
+    z_cl = "Cluster POC (-10%/+10%)"
+    z_up = "Sopra POC (>+10%)"
+    z_dn = "Sotto POC (<-10%)"
+
+    sp_dn, t_dn, m_dn = paired_spread_stats(df, z_cl, z_dn, "ExRet_6M")
+    sp_up, t_up, m_up = paired_spread_stats(df, z_cl, z_up, "ExRet_6M")
+
+    mae_cl = df[df["Zone"] == z_cl]["MAE_6M"].median()
+    mae_up = df[df["Zone"] == z_up]["MAE_6M"].median()
+    mae_dn = df[df["Zone"] == z_dn]["MAE_6M"].median()
+
+    # Verdetto operativo automatico
+    beats_down = pd.notna(sp_dn) and (sp_dn > 0.5)
+    beats_up = pd.notna(sp_up) and (sp_up > 0.5)
+    protects_mae = (mae_cl > mae_up + 1.0) and (mae_cl > mae_dn + 1.0)
+
+    if beats_up and beats_down:
+        verdict = "PROMOSSO: il Cluster POC batte sia 'Sopra POC' sia 'Sotto POC' sull'Excess Return a 6 mesi. Ha senso mantenerlo nello score."
+    elif beats_down and not beats_up:
+        verdict = "SEGNALE ASIMMETRICO (SOLO FILTRO RESISTENZA): stare Sotto POC penalizza rispetto al Cluster, ma comprare Sopra POC rende comunque di più. Ridurre il peso del POC o usarlo solo come penalità per chi è sotto."
+    elif protects_mae:
+        verdict = "FILTRO DI RISCHIO: il Cluster POC non genera extra-rendimento superiore, ma riduce sensibilmente il drawdown post-ingresso (MAE)."
+    else:
+        verdict = "NON VALIDATO COME FATTORE DI SCORE: il Cluster POC non batte le altre zone né su rendimento né su protezione dal drawdown. Tenerlo solo come supporto visivo su TradingView."
+
+    sp_dn_txt = f"{sp_dn:+.2f}% (t = {t_dn:.2f}, {m_dn} mesi comuni)" if pd.notna(sp_dn) else "N/D"
+    sp_up_txt = f"{sp_up:+.2f}% (t = {t_up:.2f}, {m_up} mesi comuni)" if pd.notna(sp_up) else "N/D"
+
+    lines = [
+        "# Backtest Segnale POC — Report Event Study (3 Zone)",
+        f"- **Data esecuzione:** {today}",
+        f"- **Campione effettivo:** {len(df)} segnali su {n_tickers} aziende ({area_txt})",
+        f"- **Regola evento:** Drawdown 3Y <= -20%, liquidità >= 1M$/settimana, cooldown 26 settimane, costi 20 bps A/R.",
+        f"- **Benchmark:** `SPY` per USA, `EXSA.DE` (STOXX Europe 600) per Europa/Italia.",
+        "",
+        "## Verdetto Sintetico",
+        f"> **{verdict}**",
+        "",
+        f"- **Effetto Resistenza (Cluster POC − Sotto POC a 6M):** `{sp_dn_txt}`",
+        f"- **Effetto Supporto (Cluster POC − Sopra POC a 6M):** `{sp_up_txt}`",
+        f"- **Drawdown mediano post-ingresso (MAE 6M):** Sopra `{mae_up:.1f}%` · Cluster `{mae_cl:.1f}%` · Sotto `{mae_dn:.1f}%`",
+        "",
+        "![Risultati Backtest POC](backtest_poc_results.png)",
+        "",
+        "## 1. Risultati Generali (2013–2025)",
+        df_to_md(build_summary_df(df)),
+        "",
+        "## 2. Stabilità nel Tempo",
+        "### Periodo 1 (2013–2019)",
+        df_to_md(build_summary_df(df[df["Period"] == "2013-2019"])),
+        "",
+        "### Periodo 2 (2020–2025)",
+        df_to_md(build_summary_df(df[df["Period"] == "2020-2025"])),
+        "",
+        "## 3. Confronto Geografico (USA vs Europa/Italia)",
+        "### Mercato USA (vs SPY)",
+        df_to_md(build_summary_df(df[df["Area"] == "USA"])),
+        "",
+        "### Europa & Italia (vs EXSA.DE)",
+        df_to_md(build_summary_df(df[df["Area"] == "Europa/Italia"])),
+        "",
+        "## 4. Spaccato per Dimensione / Liquidità (Point-in-Time)",
+        "_Fasce calcolate sui terzili di Dollar Volume mediano per Area e Anno alla data del segnale (nessun look-ahead)._",
+        "",
+    ]
+
+    for tier in ["Big", "Mid", "Small"]:
+        lines.append(f"### Fascia {tier}")
+        lines.append(df_to_md(build_summary_df(df[df["Size_Tier"] == tier])))
+        lines.append("")
+
+    lines.extend([
+        "---",
+        "**Nota metodologica:** i dati Yahoo Finance non includono i titoli falliti o delistati (*survivorship bias*). "
+        "I rendimenti assoluti risultano quindi leggermente sovrastimati: per valutare il POC vanno guardate le **differenze tra le 3 zone**.",
+    ])
+
+    report_text = "\n".join(lines)
+    with open("BACKTEST_REPORT.md", "w", encoding="utf-8") as f:
+        f.write(report_text)
+    print("Report salvato in: BACKTEST_REPORT.md")
+    print("\n" + "=" * 80)
+    print(verdict)
+    print("=" * 80)
 
 
 def main():
-    universe = get_universe()
-    data_map = download_weekly_data(universe)
-    df_events = run_event_study(data_map)
+    universe_map = build_global_universe()
+    data_map = download_weekly_data(universe_map)
+    df_ev = run_event_study(data_map, universe_map)
 
-    if df_events.empty:
-        print("Nessun segnale generato.")
-        return
+    if df_ev.empty:
+        raise RuntimeError("Nessun segnale generato.")
 
-    df_events.to_csv("backtest_poc_trades.csv", index=False)
-    print(f"\nTotale segnali registrati (tutte le varianti): {len(df_events)}")
-    print("Dettaglio singolo trade salvato in: backtest_poc_trades.csv")
-
-    df_p1 = df_events[df_events["Period"] == "2013-2019"]
-    df_p2 = df_events[df_events["Period"] == "2020-2025"]
-
-    summarize_table(df_events, "RISULTATI COMPLESSIVI (2013-2025)")
-    summarize_table(df_p1, "SOTTO-CAMPIONE 1 (2013-2019)")
-    summarize_table(df_p2, "SOTTO-CAMPIONE 2 — OUT-OF-SAMPLE (2020-2025)")
-    print_verdict(df_events, df_p2)
-    save_chart(df_events)
+    df_ev.to_csv("backtest_poc_trades.csv", index=False)
+    print(f"Totale segnali registrati: {len(df_ev)} su {df_ev['Ticker'].nunique()} titoli.")
+    save_4panel_chart(df_ev)
+    generate_markdown_report(df_ev)
 
 
 if __name__ == "__main__":
